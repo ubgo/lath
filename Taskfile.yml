@@ -57,6 +57,7 @@ tasks:
   check:
     desc: "the gate — fmt, lint, vet, race tests, across BOTH module sets"
     cmds:
+      - task: names:check
       - task: fmt:check
       - task: lint
       - go vet {{.PKGS}}
@@ -304,3 +305,8 @@ tasks:
     desc: drop the compiled-pipeline cache and built binary
     cmds:
       - /bin/rm -rf "${HOME}/Library/Caches/lath" bin
+
+  names:check:
+    desc: Fail if a tracked file holds a private name listed (as a sha256 hash) in .github/denyhash.txt
+    cmds:
+      - bash scripts/check-names.sh
