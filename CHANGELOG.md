@@ -6,6 +6,10 @@ Each module is versioned independently, because they are independently importabl
 
 ## [Unreleased]
 
+## [kit/v0.1.5] — 2026-12-06
+
+For a deploy driven through a build host: lath runs on one machine, the images are built on another, and the deploy's last hop must use a key that lives only in a password manager on the build host.
+
 ### Added
 
 - `kit/sshagent` — a private ssh-agent for one job, on whichever machine a `Runner` points at. `AddFrom` runs a command there (a password manager's show) and pipes its output into `ssh-add` there, keeping only the armoured key block, so a key that lives on a build host goes into an agent on that host without being written to a file or crossing the connection to the machine running lath. `Host` returns an `ssh.Host` that offers that agent's keys and no others (`-F none`, `IdentityAgent`, `IdentityFile=none`); `KeyLifetime` is the backstop for a run that never reaches `Stop`. For a deploy whose target accepts only a restricted key held in a password manager on the build host.
