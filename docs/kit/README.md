@@ -1,6 +1,6 @@
 # kit, the library reference
 
-29 packages that any Go program can import, whether or not it uses lath. None of them imports `pipeline`; that is the line between a library and a pipeline adapter, and it is the only rule deciding what belongs here.
+30 packages that any Go program can import, whether or not it uses lath. None of them imports `pipeline`; that is the line between a library and a pipeline adapter, and it is the only rule deciding what belongs here.
 
 Every package follows the same conventions: `context.Context` first, `error` last, functional options or an options struct for configuration, and **one typed escape hatch** so a caller who needs something the package does not model is never stuck.
 
@@ -11,6 +11,7 @@ Every package follows the same conventions: `context.Context` first, `error` las
 | [`proc`](proc.md) | running processes, signals, finding them by pattern | `pgrep` for `Find` |
 | [`runner`](runner.md) | deciding **where** a command runs, local or over ssh |, |
 | [`ssh`](ssh.md) | commands and files on another machine | `ssh`, `scp` |
+| [`sshagent`](sshagent.md) | a private ssh-agent for one job, fed by a command on the machine it runs on | `ssh-agent`, `ssh-add` |
 | [`remotefs`](remotefs.md) | reading and writing files wherever a Runner points | POSIX `sh` |
 | [`docker`](docker.md) | building images, running containers, registries | `docker` |
 | [`git`](git.md) | reading a working tree, and writing to one: clone, commit, push, tag | `git` |
@@ -33,7 +34,7 @@ Every package follows the same conventions: `context.Context` first, `error` las
 | [`download`](download.md) | fetching a URL, verified before it lands |, |
 | [`wait`](wait.md) | polling until a condition or an endpoint is ready |, |
 | [`supervise`](supervise.md) | restart with backoff; one-shot retry |, |
-| [`lock`](lock.md) | single-instance guard with stale detection | `ps` |
+| [`lock`](lock.md) | single-instance guard with stale detection; an flock held on another machine | `ps`; `flock` for `AcquireOn` |
 | [`confirm`](confirm.md) | typed confirmation that never hangs in CI |, |
 | [`out`](out.md) | log files and line-prefixed output |, |
 | [`repo`](repo.md) | locating the repository root |, |
