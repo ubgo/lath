@@ -74,6 +74,17 @@ func (h Host) String() string {
 	return s
 }
 
+// Args returns the ssh flags and the target for this host, without a command:
+// everything Run would pass to ssh before the command itself.
+//
+// For running ssh somewhere other than here. Run executes ssh on this
+// machine; a hop that starts on another one, a build host reaching a deploy
+// target, is that machine's Runner running "ssh" with these arguments and the
+// command appended. Building the flags anywhere else would lose BatchMode and
+// the connect timeout, the two defaults that keep an unattended ssh from
+// hanging.
+func (h Host) Args() []string { return h.args() }
+
 // args builds the ssh flags for this host, without the command.
 func (h Host) args() []string {
 	timeout := h.ConnectTimeout

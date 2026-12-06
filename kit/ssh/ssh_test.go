@@ -96,6 +96,26 @@ func TestHostFlagsAreBuiltCorrectly(t *testing.T) {
 	}
 }
 
+// TestArgsAreWhatRunPasses pins that Args is the argv Run hands to ssh, minus
+// the command: a hop run through another machine's Runner must keep the same
+// BatchMode and timeout defaults, and end with the target so the caller's
+// command lands after it.
+func TestArgsAreWhatRunPasses(t *testing.T) {
+	log := fakeSSH(t, "exit 0")
+	host := ssh.Host{Addr: "10.0.0.5", User: "deploy", Port: 2222, Extra: []string{"-F", "none"}}
+	if _, err := ssh.Run(context.Background(), host, "release-1a2b3c4"); err != nil {
+		t.Fatal(err)
+	}
+	ran := argv(t, log)
+	args := host.Args()
+	if len(ran) != len(args)+1 || strings.Join(ran[:len(args)], " ") != strings.Join(args, " ") || ran[len(ran)-1] != "release-1a2b3c4" {
+		t.Fatalf("Args %v is not Run's argv %v without the command", args, ran)
+	}
+	if args[len(args)-1] != "deploy@10.0.0.5" || !contains(args, "-o", "BatchMode=yes") {
+		t.Fatalf("Args must keep BatchMode and end with the target: %v", args)
+	}
+}
+
 // TestZeroHostUsesSSHDefaults pins that an unset field falls through to ssh's
 // own configuration rather than being forced to a guess, a host described in
 // ~/.ssh/config needs only its alias here.

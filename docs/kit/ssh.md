@@ -20,6 +20,7 @@ type Host struct {
     Extra          []string        // raw flags
 }
 func (h Host) String() string      // "deploy@box:2222"
+func (h Host) Args() []string      // ssh's flags and target, without the command
 ```
 
 Everything but `Addr` falls through to ssh's own configuration, so a host already described in `~/.ssh/config` needs only its alias:
@@ -64,6 +65,19 @@ err = ssh.Reachable(ctx, host, 10*time.Second)
 ⚠️ **`BatchMode=yes` is always set.** Essential, not optional: without it ssh prompts for a password on a stdin nothing is attached to, and an automated task hangs until something kills it, with nothing in the log to explain the silence.
 
 **`Reachable` runs `true` rather than only opening a socket**, so the answer covers authentication too. A host that accepts TCP but refuses the key is not usable, and calling it reachable sends the caller looking in the wrong place.
+
+## A hop that starts somewhere else
+
+`Run` executes ssh on THIS machine. When the hop starts on another one, a build host reaching a deploy target with a key only the build host holds, run `ssh` through that machine's `Runner` with `Args()` and the command appended:
+
+```go
+build := runner.Remote{Host: ssh.Host{Addr: "build-1.example.com"}}
+target := ssh.Host{Addr: "10.0.0.5", User: "deploy"}
+
+r, err := build.Run(ctx, "ssh", append(target.Args(), "release-1a2b3c4"), proc.Capture())
+```
+
+`Args` carries the same `BatchMode` and connect timeout `Run` does, which is the reason to use it rather than assembling the flags by hand. [`kit/sshagent`](sshagent.md) builds a `Host` that authenticates with a private agent on the build host.
 
 ## Quoting
 

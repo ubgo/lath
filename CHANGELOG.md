@@ -6,6 +6,12 @@ Each module is versioned independently, because they are independently importabl
 
 ## [Unreleased]
 
+### Added
+
+- `kit/sshagent` — a private ssh-agent for one job, on whichever machine a `Runner` points at. `AddFrom` runs a command there (a password manager's show) and pipes its output into `ssh-add` there, keeping only the armoured key block, so a key that lives on a build host goes into an agent on that host without being written to a file or crossing the connection to the machine running lath. `Host` returns an `ssh.Host` that offers that agent's keys and no others (`-F none`, `IdentityAgent`, `IdentityFile=none`); `KeyLifetime` is the backstop for a run that never reaches `Stop`. For a deploy whose target accepts only a restricted key held in a password manager on the build host.
+- `kit/lock.AcquireOn` — an `flock(1)` held on the machine a `Runner` points at, for as long as this process keeps it: one command that takes the lock and waits on its stdin, so a killed process or a dropped ssh connection releases it. Refusals name the holder; `Release` reports a hold that ended early. For one deploy at a time on a build host that several machines drive.
+- `kit/ssh.Host.Args` — ssh's flags and target without the command, for running ssh through another machine's `Runner` (a build host reaching a deploy target) with the same `BatchMode` and connect-timeout defaults `Run` uses.
+
 ## [kit/v0.1.2] · [steps/v0.1.1] — 2026-11-10
 
 ### Added
