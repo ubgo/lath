@@ -87,3 +87,38 @@ if !lock.LivenessVerifiable() {
 Note that "is `ps` installed" is the wrong question and was tried first: `ps` exists on Windows and simply reports no start time. The Windows build therefore never runs it: each spawn cost hundreds of milliseconds for a guaranteed-empty answer, and three of them per `Acquire` once took a fail-fast refusal past a second on CI.
 
 `Held` is advisory only: the answer can be stale the instant it returns. Use it for reporting, never for deciding whether to proceed. That is what `Acquire` is for.
+
+## A lock on another machine: AcquireOn
+
+```go
+func AcquireOn(ctx context.Context, r runner.Runner, path string, opts ...Option) (*Hold, error)
+
+func (h *Hold) Release() error
+func (h *Hold) Path() string
+func (h *Hold) Info() Info
+```
+
+`Acquire` guards a file on THIS machine. `AcquireOn` is for a resource that lives on another one: a build folder on a build host, a deploy on a server two laptops can reach. It takes the target's own `flock(1)`, so it also excludes any script on that host taking the same flock, which lets a pipeline and a hand-run shell script agree on one lock file.
+
+```go
+build := runner.Remote{Host: ssh.Host{Addr: "build-1.example.com"}}
+
+held, err := lock.AcquireOn(ctx, build, "/srv/acme/locks/deploy-staging.lock",
+    lock.Note("deploy staging"), lock.Wait(2*time.Minute))
+if errors.Is(err, lock.ErrHeld) {
+    return fmt.Errorf("another staging deploy is running: %w", err) // names its holder
+}
+if err != nil {
+    return err
+}
+defer held.Release()
+```
+
+**The hold is one command that keeps running on the target**: `sh` takes the lock and then waits on its standard input, a pipe from this process. Over ssh that pipe is the connection, so if this process is killed or the connection drops, the lock goes with it. That is why there is no stale detection here and `StaleAfter` is not consulted: an flock cannot outlive its holder, so there is nothing to age out. `Wait` and `Note` mean what they mean for `Acquire`, and the context bounds the whole hold.
+
+**A refusal names the holder.** Once the lock is taken, the holder's `Info` is written into the lock file (`0644`), and a refused caller's error quotes it: `pid 4242 on laptop-1 since … (deploy staging): lock: held by another process`.
+
+**`Release` reports a hold that ended early.** If the connection dropped mid-run, the lock was NOT held for everything between `AcquireOn` and `Release`, and only the caller can say whether that matters, so `Release` returns an error saying so rather than nil.
+
+⚠️ Needs `sh` and `flock(1)` (util-linux) on the target, so a Linux host. macOS does not ship `flock`, and the error says so (`ErrNoFlock`) rather than quoting a shell's "not found".
+
