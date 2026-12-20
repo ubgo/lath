@@ -11,8 +11,8 @@ go 1.24
 // never grows a dependency to be debuggable; the cost lands here, on the
 // binary the user installs, instead.
 require (
-	github.com/ubgo/lath/kit v0.1.0
-	github.com/ubgo/lath/pipeline v0.1.0
+	github.com/ubgo/lath/kit v0.1.4
+	github.com/ubgo/lath/pipeline v0.1.2
 )
 
 // No replace directives, deliberately, and this module is the reason the rule
