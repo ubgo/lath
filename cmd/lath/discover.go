@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -30,6 +31,11 @@ const (
 	SigArgsError Signature = "func(...string) error"
 	// SigCtxArgsError is `func Name(context.Context, ...string) error`.
 	SigCtxArgsError Signature = "func(context.Context, ...string) error"
+	// SigFlow is a flow: `func Name(workflow.Ctx, In) (Out, error)`, or
+	// `var Name = workflow.Define(...)`. It runs through flowrun: a rehearsal
+	// by default, for real with --apply, its calls saved so a run that stops
+	// can be resumed.
+	SigFlow Signature = "func(workflow.Ctx, In) (Out, error)"
 )
 
 // errorTypeName is the identifier a dispatchable target must return.
@@ -43,7 +49,7 @@ const errorTypeName = "error"
 
 // SignatureValues is the canonical iteration order, used to build the error
 // message shown when a function's shape is not supported.
-var SignatureValues = []Signature{SigPlain, SigError, SigCtxError, SigArgsError, SigCtxArgsError}
+var SignatureValues = []Signature{SigPlain, SigError, SigCtxError, SigArgsError, SigCtxArgsError, SigFlow}
 
 // Statement renders the Go statement that invokes a target with this signature.
 //
@@ -74,6 +80,10 @@ func (s Signature) Statement(funcName, argsExpr string) (string, error) {
 		return "err = " + funcName + "(" + argsExpr + "...)", nil
 	case SigCtxArgsError:
 		return "err = " + funcName + "(ctx, " + argsExpr + "...)", nil
+	case SigFlow:
+		// A flow is not called directly: flowrun runs it, found by its
+		// command, so here funcName is the command ("deploy", "ops release").
+		return "err = " + flowRunFunc + "(ctx, " + strconv.Quote(funcName) + ", " + argsExpr + ")", nil
 	default:
 		return "", fmt.Errorf("signature %q has no call form", s)
 	}
@@ -98,6 +108,19 @@ const (
 	goTestFileSuffix = "_test.go"
 )
 
+// The workflow package a flow is written against, as discovery matches it.
+const (
+	// workflowImportPath is the package a flow imports.
+	workflowImportPath = "github.com/ubgo/workflow"
+	// workflowPkgName is its package name, the qualifier when the import has
+	// no alias.
+	workflowPkgName = "workflow"
+	// workflowCtxType is the flow handle's type name, `workflow.Ctx`.
+	workflowCtxType = "Ctx"
+	// workflowDefineFunc makes a flow: `workflow.Define(name, fn, opts...)`.
+	workflowDefineFunc = "Define"
+)
+
 // Target is one exported function discovered in the definition, exposed as a
 // command.
 type Target struct {
@@ -120,6 +143,10 @@ type Target struct {
 	Doc string
 	// Sig is how the dispatcher must call it.
 	Sig Signature
+	// FlowVar marks a SigFlow target declared as `var Name =
+	// workflow.Define(...)`, which names itself; a flow function is defined
+	// by the dispatcher under the name FlowName gives.
+	FlowVar bool
 	// File is where it was found, for error messages.
 	File string
 }
@@ -244,7 +271,7 @@ func namespaceDirs(dir string) ([]string, error) {
 		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 			continue
 		}
-		if name == internalDirName {
+		if name == internalDirName || name == runsDirName {
 			continue
 		}
 		nested, err := os.ReadDir(filepath.Join(dir, name))
@@ -287,7 +314,18 @@ func discoverPackage(dir, namespace string) (targets []Target, rejected []string
 
 	for pkgName, pkg := range pkgs {
 		for path, file := range pkg.Files {
+			label := filepath.Base(path)
+			if namespace != "" {
+				label = filepath.Join(namespace, label)
+			}
+			wf := workflowAlias(file)
 			for _, decl := range file.Decls {
+				if gd, ok := decl.(*ast.GenDecl); ok {
+					for _, name := range flowVars(gd, wf) {
+						targets = append(targets, newTarget(name, namespace, pkgName, label, SigFlow, docOf(gd), true))
+					}
+					continue
+				}
 				fn, ok := decl.(*ast.FuncDecl)
 				if !ok || fn.Recv != nil { // methods are not commands
 					continue
@@ -296,33 +334,149 @@ func discoverPackage(dir, namespace string) (targets []Target, rejected []string
 				if !ast.IsExported(name) || name == goTestMainFunc {
 					continue
 				}
-				label := filepath.Base(path)
-				if namespace != "" {
-					label = filepath.Join(namespace, label)
+				if namespace == "" && name == undoActionsFunc {
+					continue // the definition's undo actions, not a command
 				}
 				sig, ok := classify(fn.Type)
+				if !ok && isFlowFunc(fn.Type, wf) {
+					sig, ok = SigFlow, true
+				}
 				if !ok {
 					rejected = append(rejected, fmt.Sprintf(
 						"  %s (%s): unsupported signature", name, label))
 					continue
 				}
-				command := strings.ToLower(name)
-				if namespace != "" {
-					command = namespace + commandSeparator + command
-				}
-				targets = append(targets, Target{
-					Func:      name,
-					Namespace: namespace,
-					Package:   packageNameFor(namespace, pkgName),
-					Command:   command,
-					Doc:       firstDocLine(fn.Doc),
-					Sig:       sig,
-					File:      label,
-				})
+				targets = append(targets, newTarget(name, namespace, pkgName, label, sig, fn.Doc, false))
 			}
 		}
 	}
 	return targets, rejected, nil
+}
+
+// newTarget builds a discovered target.
+func newTarget(name, namespace, pkgName, label string, sig Signature, doc *ast.CommentGroup, flowVar bool) Target {
+	command := strings.ToLower(name)
+	if namespace != "" {
+		command = namespace + commandSeparator + command
+	}
+	return Target{
+		Func:      name,
+		Namespace: namespace,
+		Package:   packageNameFor(namespace, pkgName),
+		Command:   command,
+		Doc:       firstDocLine(doc),
+		Sig:       sig,
+		FlowVar:   flowVar,
+		File:      label,
+	}
+}
+
+// FlowName is the permanent name a flow function is defined under: its
+// command, with a namespace joined by a dot ("deploy", "ops.release"). Runs
+// are saved under it, so renaming the function orphans its saved runs.
+func (t Target) FlowName() string {
+	return strings.ReplaceAll(t.Command, commandSeparator, ".")
+}
+
+// workflowAlias is the name a file imports the workflow package under, or ""
+// when it does not import it.
+func workflowAlias(f *ast.File) string {
+	for _, imp := range f.Imports {
+		if path, err := strconv.Unquote(imp.Path.Value); err != nil || path != workflowImportPath {
+			continue
+		}
+		if imp.Name != nil {
+			if imp.Name.Name == "_" || imp.Name.Name == "." {
+				return ""
+			}
+			return imp.Name.Name
+		}
+		return workflowPkgName
+	}
+	return ""
+}
+
+// isFlowFunc reports whether ft is func(<wf>.Ctx, In) (Out, error).
+// Matched by text like the other shapes: discovery does not type-check.
+func isFlowFunc(ft *ast.FuncType, wf string) bool {
+	if wf == "" || ft.Params == nil || ft.Results == nil {
+		return false
+	}
+	var params []ast.Expr
+	for _, f := range ft.Params.List {
+		for range max(len(f.Names), 1) {
+			params = append(params, f.Type)
+		}
+	}
+	var results []ast.Expr
+	for _, f := range ft.Results.List {
+		for range max(len(f.Names), 1) {
+			results = append(results, f.Type)
+		}
+	}
+	if len(params) != 2 || len(results) != 2 {
+		return false
+	}
+	if _, variadic := params[1].(*ast.Ellipsis); variadic {
+		return false
+	}
+	sel, ok := params[0].(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok || pkg.Name != wf || sel.Sel.Name != workflowCtxType {
+		return false
+	}
+	id, ok := results[1].(*ast.Ident)
+	return ok && id.Name == errorTypeName
+}
+
+// flowVars returns the exported names of `var Name = <wf>.Define(...)`
+// declarations in gd: flows that carry their own options.
+func flowVars(gd *ast.GenDecl, wf string) []string {
+	if wf == "" || gd.Tok != token.VAR {
+		return nil
+	}
+	var out []string
+	for _, spec := range gd.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 || !ast.IsExported(vs.Names[0].Name) {
+			continue
+		}
+		call, ok := vs.Values[0].(*ast.CallExpr)
+		if !ok {
+			continue
+		}
+		fun := call.Fun
+		switch x := fun.(type) {
+		case *ast.IndexExpr:
+			fun = x.X
+		case *ast.IndexListExpr:
+			fun = x.X
+		}
+		sel, ok := fun.(*ast.SelectorExpr)
+		if !ok {
+			continue
+		}
+		if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == wf && sel.Sel.Name == workflowDefineFunc {
+			out = append(out, vs.Names[0].Name)
+		}
+	}
+	return out
+}
+
+// docOf is a var declaration's doc comment.
+func docOf(gd *ast.GenDecl) *ast.CommentGroup {
+	if gd.Doc != nil {
+		return gd.Doc
+	}
+	if len(gd.Specs) == 1 {
+		if vs, ok := gd.Specs[0].(*ast.ValueSpec); ok {
+			return vs.Doc
+		}
+	}
+	return nil
 }
 
 // packageNameFor returns the Go package name to qualify calls with, or "" for
@@ -452,4 +606,28 @@ func warnRejected(rejected []string) {
 	fmt.Fprintf(os.Stderr, "lath: %d exported function(s) found but not usable as commands:\n%s\n"+
 		"supported shapes:\n  %s\n\n",
 		len(rejected), strings.Join(rejected, "\n"), joinSignatures())
+}
+
+// declaresUndoActions reports whether the definition root declares
+// `func UndoActions() []undo.Action`, the undo actions of its own actions,
+// which the generated dispatcher passes to flowrun.
+func declaresUndoActions(dir string) (bool, error) {
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, dir, func(fi fs.FileInfo) bool {
+		return !strings.HasSuffix(fi.Name(), goTestFileSuffix) && fi.Name() != generatedFileName
+	}, 0)
+	if err != nil {
+		return false, fmt.Errorf("discover %s: %w", dir, err)
+	}
+	for _, pkg := range pkgs {
+		for _, file := range pkg.Files {
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if ok && fn.Recv == nil && fn.Name.Name == undoActionsFunc {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, nil
 }

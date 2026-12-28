@@ -45,12 +45,26 @@ const (
 	VerbVersion Verb = "version"
 	// VerbHelp prints usage.
 	VerbHelp Verb = "help"
+	// VerbRuns lists the saved runs of the definition's flows.
+	VerbRuns Verb = "runs"
+	// VerbResume continues a flow's run that stopped: a waiting one as it
+	// stands, a failed one again from the call that failed or --from a call.
+	VerbResume Verb = "resume"
+	// VerbSend answers a flow's run that waits for a signal, then continues
+	// it.
+	VerbSend Verb = "send"
+	// VerbUndo undoes what a flow's run made, newest first.
+	VerbUndo Verb = "undo"
 )
+
+// FlowVerbs are the verbs that act on saved runs of flows. lath hands each to
+// the definition's flowrun, behind flowArg.
+var FlowVerbs = []Verb{VerbRuns, VerbResume, VerbSend, VerbUndo}
 
 // VerbValues is the canonical iteration order, drives the help listing, so a
 // verb cannot appear in the switch without appearing in the help, or vice
 // versa.
-var VerbValues = []Verb{VerbRun, VerbPlan, VerbDryRun, VerbList, VerbTUI, VerbInit, VerbCache, VerbVersion, VerbHelp}
+var VerbValues = []Verb{VerbRun, VerbPlan, VerbDryRun, VerbRuns, VerbResume, VerbSend, VerbUndo, VerbList, VerbTUI, VerbInit, VerbCache, VerbVersion, VerbHelp}
 
 // Valid reports whether v is a declared verb.
 func (v Verb) Valid() bool {
@@ -106,6 +120,28 @@ const (
 // helpers are not commands, so it is never treated as a namespace, while
 // remaining importable by the definition as usual.
 const internalDirName = "internal"
+
+// runsDirName is the folder under the definition where flowrun keeps flows'
+// runs (.lath/runs). It is never a namespace and never hashed: it holds run
+// history, not source.
+const runsDirName = "runs"
+
+// undoActionsFunc is the optional function of the definition root that lists
+// the undo actions of its own actions: `func UndoActions() []undo.Action`.
+// It is passed to flowrun, not exposed as a command.
+const undoActionsFunc = "UndoActions"
+
+// Flow support in the generated dispatcher.
+const (
+	// flowArg is the hidden first argument that hands the rest to flowrun
+	// (`<binary> --lath-flow resume <run>`). It cannot clash with a target:
+	// a target's name is a Go identifier.
+	flowArg = "--lath-flow"
+	// flowRunFunc is the generated helper a flow target's case calls.
+	flowRunFunc = "lathRunFlow"
+	// flowrunImportPath is the package that runs flows.
+	flowrunImportPath = "github.com/ubgo/lath/flowrun"
+)
 
 // commandSeparator joins a namespace to its target in a command name. A space,
 // because that is how the user types it: `lath run secrets push`.

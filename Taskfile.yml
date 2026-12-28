@@ -197,7 +197,7 @@ tasks:
   fmt:check:
     desc: fail if anything is unformatted
     cmds:
-      - 'test -z "$(gofmt -l cmd kit pipeline steps example)" || { gofmt -l cmd kit pipeline steps example; exit 1; }'
+      - 'test -z "$(gofmt -l cmd kit pipeline steps action actions flowrun example)" || { gofmt -l cmd kit pipeline steps action actions flowrun example; exit 1; }'
 
   lint:
     desc: lint every module
@@ -223,6 +223,29 @@ tasks:
     cmds:
       - go test {{.PKGS}}
       - cd {{.DEF_DIR}} && GOWORK=off go test ./...
+
+  check:contract:
+    desc: "vet, lint and race-test action, actions and flowrun against a local workflow checkout, until they and workflow v0.3.0 are tagged (usage: WORKFLOW_DIR=../workflow task check:contract)"
+    cmds:
+      - '{{.LOCK}} task check:contract:run'
+
+  check:contract:run:
+    desc: "the check:contract body WITHOUT the lock (use check:contract)"
+    cmds:
+      # A go.work of its own in a temporary folder, so no local path is ever
+      # written into this repository. See the note in go.work.
+      - |
+        test -n "${WORKFLOW_DIR:-}" || { echo "set WORKFLOW_DIR to a workflow checkout"; exit 1; }
+        root="{{.TASKFILE_DIR}}"
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+        printf 'go 1.24.0\n\nuse (\n\t%s/kit\n\t%s/action\n\t%s/actions\n\t%s/flowrun\n\t%s\n)\n' \
+          "$root" "$root" "$root" "$root" "$(cd "$WORKFLOW_DIR" && pwd)" > "$tmp/go.work"
+        for m in action actions flowrun; do
+          (cd "$root/$m" && GOWORK="$tmp/go.work" go vet ./... \
+            && GOWORK="$tmp/go.work" golangci-lint run --config "$root/.golangci.yml" ./... \
+            && GOWORK="$tmp/go.work" go test -race ./...) || exit 1
+        done
 
   tidy:
     desc: tidy every module

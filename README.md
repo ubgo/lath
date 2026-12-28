@@ -257,6 +257,9 @@ lath/
   kit/                module github.com/ubgo/lath/kit — the libraries, no pipeline required
   pipeline/           module github.com/ubgo/lath/pipeline — the engine
   steps/              module github.com/ubgo/lath/steps — the adapters
+  action/             module github.com/ubgo/lath/action — the Action type for flows (experimental)
+  actions/            module github.com/ubgo/lath/actions — git, docker and caddy actions (experimental)
+  flowrun/            module github.com/ubgo/lath/flowrun — runs flows: rehearse, apply, resume, send, undo (experimental)
   example/            module example — a stand-in for a user's repository
     .lath/            module deploydef — THE DEFINITION, outside the workspace
 ```
@@ -268,6 +271,9 @@ Every package sits exactly where its import path says. Go requires a module path
 | `github.com/ubgo/lath/pipeline` | nothing of ours | the engine is domain-free: no Docker, no SSH, no notion of a deploy. Reusable for any staged process. |
 | `github.com/ubgo/lath/steps` | `github.com/ubgo/lath/pipeline` | the deploy primitives. A project can swap these wholesale without touching execution semantics. |
 | `github.com/ubgo/lath/cmd/lath` | `kit`, `pipeline`, for the debugger only | the runner compiles a definition; it never imports one, and links no deploy library. The two exceptions are the step debugger's transport, which both ends must agree on. |
+| `github.com/ubgo/lath/action` | nothing | the Action type: a typed job with an optional dry run and undo. Actions never import the workflow library. |
+| `github.com/ubgo/lath/actions` | `action`, `kit` | the actions a deploy flow calls. |
+| `github.com/ubgo/lath/flowrun` | `actions`, `github.com/ubgo/workflow` | runs a definition's flows. Imported only by the code lath generates, so the runner itself never links it. |
 | `deploydef` | `pipeline`, `steps`, never the runner | the definition. A nested module outside `go.work`, so its dependencies never enter the application's module graph. |
 
 Separate modules rather than one module with packages: a user's definition should be able to require the engine and the steps **without** pulling in the runner. Module boundaries make that structural instead of conventional.
@@ -292,7 +298,14 @@ lath plan deploy prod --json
 lath cache --json
 lath init                          # scaffold a definition
 lath version
+lath runs                          # the saved runs of the definition's flows
+lath resume <run>                  # carry on a run that stopped, without redoing finished calls
+lath resume <run> --from=build#0   # ...or again from a call
+lath send <run> approve true       # answer a run that waits
+lath undo <run>                    # undo what a run made, newest first
 ```
+
+The last four are for flows, deploys written on `github.com/ubgo/workflow` that keep every finished call so a failed or killed run carries on where it stopped. See [`docs/FLOWS.md`](docs/FLOWS.md).
 
 `plan` and `dry-run` are the two halves of "what would this do". `plan` describes the pipeline without running a step; `dry-run` runs every step with its side effects suppressed, which catches the faults that only appear once values are flowing. Both are the runner's, not the definition's, so they work on a definition that never thought to offer them.
 
@@ -401,6 +414,7 @@ A named type, for something reused or configurable, implement `Name`, `Requires`
 - [`docs/DEFINITION-ISOLATION.md`](docs/DEFINITION-ISOLATION.md), why the definition is a nested module rather than a build-constrained file, with the measurements behind it.
 - [`docs/AI.md`](docs/AI.md), working on a deploy with an agent, and a comparison table against shell scripts, GitHub Actions and Kamal.
 - [`docs/TESTING.md`](docs/TESTING.md), the gate, how coverage is measured, running the whole thing on Linux from a Mac, what "supported platform" means here, and — the part worth reading before you trust any of it — **what the tests do not verify**.
+- [`docs/FLOWS.md`](docs/FLOWS.md), **experimental**: deploys as flows that resume where they stopped, with `runs`, `resume`, `send` and `undo`.
 - [`docs/DEBUGGING.md`](docs/DEBUGGING.md), step through a pipeline one step at a time with `lath tui`.
 - [`docs/DEBUGGER.md`](docs/DEBUGGER.md), why the debugger is built the way it is.
 - [`docs/pipeline/README.md`](docs/pipeline/README.md). The engine: `Step`, `State`, `Key`, `Reporter`, and the wiring check.

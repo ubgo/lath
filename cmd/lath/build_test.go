@@ -134,6 +134,33 @@ func TestScanHashIsStableAndContentSensitive(t *testing.T) {
 	}
 }
 
+// TestScanHashIgnoresTheRunStore: every real run writes to .lath/runs, and
+// that must never make lath compile the definition again.
+func TestScanHashIgnoresTheRunStore(t *testing.T) {
+	t.Parallel()
+	dir := writeDef(t, map[string]string{"a.go": "package main", goModFile: "module x"})
+	before, err := scan(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := filepath.Join(dir, runsDirName, "deploy-1")
+	if err := os.MkdirAll(run, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Named like source on purpose: nothing under the store counts, whatever
+	// its name.
+	if err := os.WriteFile(filepath.Join(run, "record.go"), []byte("a record"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	after, err := scan(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Hash != after.Hash {
+		t.Fatal("a run's files changed the definition's hash; every run would rebuild it")
+	}
+}
+
 func TestVerbValid(t *testing.T) {
 	t.Parallel()
 	for _, v := range VerbValues {
@@ -336,6 +363,82 @@ func (T) Method() error { return nil }
 // TestDiscoverRejectsUnsupportedShapes proves an un-callable function is
 // reported rather than silently omitted. A command that quietly does not
 // exist is the worst outcome.
+// TestDiscoverFlows: a flow is a function taking workflow.Ctx (under any
+// import name) or an exported var made by workflow.Define; the root's
+// UndoActions and the run store are never targets; a Ctx from another package
+// is not a flow.
+func TestDiscoverFlows(t *testing.T) {
+	t.Parallel()
+	dir := writeDef(t, map[string]string{
+		goModFile: "module d",
+		"a.go": `package main
+import wf "github.com/ubgo/workflow"
+
+// Deploy ships it.
+func Deploy(ctx wf.Ctx, in Input) (Output, error) { return Output{}, nil }
+
+// Gated asks first.
+var Gated = wf.Define("gated", Deploy, wf.Accepts(approve))
+
+var hidden = wf.Define("hidden", Deploy)
+
+func UndoActions() []int { return nil }
+`,
+		"b.go": `package main
+import "other/workflow"
+
+// NotAFlow takes another package's Ctx.
+func NotAFlow(ctx workflow.Ctx, in Input) (Output, error) { return Output{}, nil }
+`,
+		"c.go": `package main
+import (
+	wf "github.com/ubgo/workflow"
+	"other/state"
+)
+
+var _ wf.Ctx
+
+// AlsoNot takes a Ctx of another package, in a file that imports workflow.
+func AlsoNot(ctx state.Ctx, in Input) (Output, error) { return Output{}, nil }
+`,
+	})
+	// Run history lives in .lath/runs; nothing in it is ever a namespace.
+	if err := os.MkdirAll(filepath.Join(dir, runsDirName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, runsDirName, "x.go"),
+		[]byte("package runs\n\nfunc InRuns() error { return nil }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, rejected, err := discover(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flows := map[string]Target{}
+	for _, tg := range got {
+		flows[tg.Command] = tg
+	}
+	if d, ok := flows["deploy"]; !ok || d.Sig != SigFlow || d.FlowVar {
+		t.Errorf("deploy = %+v, want a flow function", d)
+	}
+	if g, ok := flows["gated"]; !ok || g.Sig != SigFlow || !g.FlowVar || g.Doc != "Gated asks first" {
+		t.Errorf("gated = %+v, want a flow var with its doc", g)
+	}
+	for _, not := range []string{"hidden", "undoactions", "notaflow"} {
+		if _, ok := flows[not]; ok {
+			t.Errorf("%s was discovered as a target", not)
+		}
+	}
+	for _, tg := range got {
+		if tg.Namespace == runsDirName {
+			t.Errorf("%s in the run store was discovered as a target", tg.Func)
+		}
+	}
+	if len(rejected) != 2 || !strings.Contains(strings.Join(rejected, ""), "NotAFlow") || !strings.Contains(strings.Join(rejected, ""), "AlsoNot") {
+		t.Errorf("rejected = %q, want NotAFlow and AlsoNot", rejected)
+	}
+}
+
 func TestDiscoverRejectsUnsupportedShapes(t *testing.T) {
 	t.Parallel()
 	dir := writeDef(t, map[string]string{
@@ -475,7 +578,12 @@ func TestEverySignatureRenders(t *testing.T) {
 			t.Errorf("signature %q has no call form: %v", sig, err)
 			continue
 		}
-		if !strings.Contains(stmt, "Target(") {
+		// A flow is run by its command through flowrun, not called.
+		call := "Target("
+		if sig == SigFlow {
+			call = `"Target"`
+		}
+		if !strings.Contains(stmt, call) {
 			t.Errorf("signature %q rendered %q, which does not call the function", sig, stmt)
 		}
 		// Anything returning an error must assign it, or the dispatcher would
@@ -559,6 +667,7 @@ func TestGeneratedDispatcherCompilesForEverySignatureMix(t *testing.T) {
 		{"ctx+args", []Signature{SigCtxArgsError}, true, true},
 		{"plain and ctx", []Signature{SigPlain, SigCtxError}, true, false},
 		{"plain and args", []Signature{SigPlain, SigArgsError}, false, true},
+		{"flow only", []Signature{SigFlow}, true, false},
 		{"every shape", SignatureValues, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -572,7 +681,7 @@ func TestGeneratedDispatcherCompilesForEverySignatureMix(t *testing.T) {
 					Doc:     "does a thing",
 				})
 			}
-			dir := writeDef(t, map[string]string{goModFile: "module d"})
+			dir := writeDef(t, map[string]string{goModFile: "module d\n\nrequire " + flowrunImportPath + " v0.1.0\n"})
 			path, err := generate(dir, targets)
 			if err != nil {
 				t.Fatal(err)
@@ -614,6 +723,58 @@ func TestGeneratedDispatcherCompilesForEverySignatureMix(t *testing.T) {
 				t.Errorf("passes os.Args[2:] = %v, want %v", got, tc.wantArgs)
 			}
 		})
+	}
+}
+
+// TestGenerateFlows: a flow target runs through flowrun by its command, a flow
+// var is wrapped with flowrun.Of, the hidden flow argument is answered before
+// any target, and the root's UndoActions reaches flowrun.
+func TestGenerateFlows(t *testing.T) {
+	t.Parallel()
+	dir := writeDef(t, map[string]string{
+		goModFile: "module d\n\nrequire (\n\t" + flowrunImportPath + " v0.1.0\n)\n",
+		"undo.go": "package main\n\nfunc UndoActions() []int { return nil }\n",
+	})
+	targets := []Target{
+		{Func: "Deploy", Command: "deploy", Sig: SigFlow},
+		{Func: "Release", Namespace: "ops", Command: "ops release", Sig: SigFlow, FlowVar: true},
+	}
+	path, err := generate(dir, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.ParseFile(token.NewFileSet(), path, src, 0); err != nil {
+		t.Fatalf("generated dispatcher does not parse: %v\n%s", err, src)
+	}
+	text := string(src)
+	for _, want := range []string{
+		`"github.com/ubgo/lath/flowrun"`,
+		`"deploy": flowrun.Define("deploy", Deploy),`,
+		`"ops release": flowrun.Of(ns_ops.Release),`,
+		`Undo: UndoActions(),`,
+		`if os.Args[1] == "` + flowArg + `" {`,
+		`os.Exit(flowrun.Main(ctx, lathFlowConfig(), os.Args[2:]))`,
+		`err = ` + flowRunFunc + `(ctx, "deploy", os.Args[2:])`,
+		`err = ` + flowRunFunc + `(ctx, "ops release", os.Args[3:])`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("dispatcher lacks %s:\n%s", want, text)
+		}
+	}
+}
+
+// TestGenerateFlowsNeedFlowrun: a definition with flows whose go.mod lacks
+// flowrun is refused with the command that fixes it, before any build.
+func TestGenerateFlowsNeedFlowrun(t *testing.T) {
+	t.Parallel()
+	dir := writeDef(t, map[string]string{goModFile: "module d\n"})
+	_, err := generate(dir, []Target{{Func: "Deploy", Command: "deploy", Sig: SigFlow}})
+	if !errors.Is(err, ErrGenerate) || !strings.Contains(err.Error(), "go get "+flowrunImportPath) {
+		t.Fatalf("err = %v, want ErrGenerate naming go get %s", err, flowrunImportPath)
 	}
 }
 

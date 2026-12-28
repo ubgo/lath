@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"text/template"
 )
@@ -38,6 +39,15 @@ type dispatch struct {
 	Statement string
 	// Doc is the help text, already trimmed to one line.
 	Doc string
+}
+
+// flowEntry is one flow in the generated flowrun.Config.
+type flowEntry struct {
+	// Key is the command that runs the flow, e.g. "deploy" or "ops release".
+	Key string
+	// Expr is the finished Go expression that makes the flowrun.Flow, e.g.
+	// `flowrun.Define("deploy", Deploy)` or `flowrun.Of(ns_ops.Release)`.
+	Expr string
 }
 
 // namespaceGroup is one nested switch: a namespace and the targets inside it.
@@ -92,6 +102,14 @@ type dispatcherData struct {
 	WaitFlag string
 	// TTYFlag is the argument saying the run owns the terminal.
 	TTYFlag string
+	// Flows are the definition's flows. When there are any, the dispatcher
+	// imports flowrun, answers FlowArg, and runs each flow target through it.
+	Flows []flowEntry
+	// FlowArg is the hidden first argument that hands the rest to flowrun.
+	FlowArg string
+	// UndoActions is the call that lists the definition's own undo actions,
+	// or empty when its root declares none.
+	UndoActions string
 }
 
 // dispatcherTemplate renders the main function.
@@ -119,6 +137,10 @@ import (
 {{- range .Groups}}
 	{{.Alias}} "{{.ImportPath}}"
 {{- end}}
+{{- if .Flows}}
+
+	"github.com/ubgo/lath/flowrun"
+{{- end}}
 {{- if .Debuggable}}
 
 	"time"
@@ -141,6 +163,13 @@ func main() {
 	// absorb, not distribute.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+{{- end}}
+{{- if .Flows}}
+	// lath's own verbs on flows (runs, resume, send, undo, tui) arrive behind
+	// this argument and belong to flowrun, not to any target.
+	if os.Args[1] == "{{.FlowArg}}" {
+		os.Exit(flowrun.Main(ctx, lathFlowConfig(), os.Args[2:]))
+	}
 {{- end}}
 
 {{- if .Debuggable}}
@@ -247,6 +276,30 @@ func usage() {
 {{- end}}
 }
 
+{{- if .Flows}}
+
+// lathFlowConfig lists the definition's flows for flowrun.
+func lathFlowConfig() flowrun.Config {
+	return flowrun.Config{
+		Flows: map[string]flowrun.Flow{
+	{{- range .Flows}}
+			{{printf "%q" .Key}}: {{.Expr}},
+	{{- end}}
+		},
+	{{- if .UndoActions}}
+		Undo: {{.UndoActions}},
+	{{- end}}
+	}
+}
+
+// lathRunFlow runs one flow target: a rehearsal, or a real run with --apply.
+// It exits with flowrun's own code, which tells a waiting run from a failed
+// one.
+func lathRunFlow(ctx context.Context, command string, args []string) error {
+	os.Exit(flowrun.Main(ctx, lathFlowConfig(), append([]string{"run", command}, args...)))
+	return nil
+}
+{{- end}}
 {{- if .Debuggable}}
 
 // takeWaitFlag removes lath's attach-timeout argument and returns it, falling
@@ -321,15 +374,31 @@ func generate(dir string, targets []Target) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	hasFlows := anySignature(targets, SigFlow)
+	undoActions := ""
+	if hasFlows {
+		if err := requireFlowrun(dir); err != nil {
+			return "", err
+		}
+		declared, err := declaresUndoActions(dir)
+		if err != nil {
+			return "", err
+		}
+		if declared {
+			undoActions = undoActionsFunc + "()"
+		}
+	}
 	data := dispatcherData{
-		Header:     generatedHeader,
-		NeedsCtx:   anySignature(targets, SigCtxError, SigCtxArgsError) || debuggable,
-		ExitUsage:  exitUsage,
-		ExitFail:   exitPipeline,
-		Debuggable: debuggable,
-		SocketFlag: socketFlag,
-		WaitFlag:   waitFlag,
-		TTYFlag:    ttyFlag,
+		Header:      generatedHeader,
+		NeedsCtx:    anySignature(targets, SigCtxError, SigCtxArgsError, SigFlow) || debuggable,
+		FlowArg:     flowArg,
+		UndoActions: undoActions,
+		ExitUsage:   exitUsage,
+		ExitFail:    exitPipeline,
+		Debuggable:  debuggable,
+		SocketFlag:  socketFlag,
+		WaitFlag:    waitFlag,
+		TTYFlag:     ttyFlag,
 	}
 
 	// Namespaces are rendered in the order they first appear in the sorted
@@ -345,7 +414,17 @@ func generate(dir string, targets []Target) (string, error) {
 			argsExpr = "os.Args[3:]"
 			qualified = namespaceAlias(t.Namespace) + "." + t.Func
 		}
-		stmt, err := t.Sig.Statement(qualified, argsExpr)
+		callee := qualified
+		if t.Sig == SigFlow {
+			// A flow is run by its command, through flowrun, never called.
+			callee = t.Command
+			expr := "flowrun.Define(" + strconv.Quote(t.FlowName()) + ", " + qualified + ")"
+			if t.FlowVar {
+				expr = "flowrun.Of(" + qualified + ")"
+			}
+			data.Flows = append(data.Flows, flowEntry{Key: t.Command, Expr: expr})
+		}
+		stmt, err := t.Sig.Statement(callee, argsExpr)
 		if err != nil {
 			// Unreachable for a Signature produced by classify, which only
 			// emits declared values. Reported rather than ignored so adding a
@@ -441,6 +520,31 @@ func usesPipeline(dir string) (bool, error) {
 	}
 	return requiresPipeline.Match(blob), nil
 }
+
+// requireFlowrun refuses a definition with flows whose go.mod does not
+// require flowrun, with the command that fixes it, rather than letting the
+// build fail on generated code the author never wrote. The fix includes a
+// blank import: `go mod tidy` reads only the author's files, so without one
+// it drops a module that only the generated dispatcher imports.
+func requireFlowrun(dir string) error {
+	blob, err := os.ReadFile(filepath.Join(dir, goModFile))
+	if err != nil {
+		return fmt.Errorf("generate dispatcher: reading %s: %w: %w", goModFile, ErrGenerate, err)
+	}
+	if requiresFlowrun.Match(blob) {
+		return nil
+	}
+	return fmt.Errorf("the definition has flows but its %s does not require %s\n"+
+		"  run `go get %s` in ./%s, and add\n"+
+		"      import _ %q\n"+
+		"  to one of its files so `go mod tidy` keeps it: only lath's generated code uses it: %w",
+		goModFile, flowrunImportPath, flowrunImportPath, definitionDir, flowrunImportPath, ErrGenerate)
+}
+
+// requiresFlowrun matches a require of the flowrun module, like
+// requiresPipeline.
+var requiresFlowrun = regexp.MustCompile(
+	`(?m)^\s*(?:require\s+)?` + regexp.QuoteMeta(flowrunImportPath) + `\s+v`)
 
 // requiresPipeline matches a require of the pipeline module, in either the
 // single-line or the grouped form, and not a longer path that merely starts

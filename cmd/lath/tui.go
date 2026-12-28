@@ -71,6 +71,11 @@ func runTUI(args []string) int {
 		if chosen, ok := findSession(sessions, args[0]); ok {
 			return attachTo(chosen)
 		}
+		// A flow steps call by call in flowrun's own stepper, not through a
+		// debug session: hand it over whole.
+		if command, rest, ok := flowCommand(args); ok {
+			return runTarget(append([]string{flowArg, string(VerbTUI), command}, rest...))
+		}
 		return launchAndAttach(args)
 	}
 
@@ -667,4 +672,28 @@ func since(t time.Time) string {
 		return fmt.Sprintf("%ds", int(d.Seconds()))
 	}
 	return d.String()
+}
+
+// flowCommand reports whether args name a flow target ("deploy", or
+// "ops release" in a namespace), and returns its command and the arguments
+// after it. A definition that cannot be read names no flow; the run that
+// follows reports why.
+func flowCommand(args []string) (command string, rest []string, ok bool) {
+	targets, _, err := discover(definitionDir)
+	if err != nil || len(args) == 0 {
+		return "", nil, false
+	}
+	for _, t := range targets {
+		if t.Sig != SigFlow {
+			continue
+		}
+		if t.Namespace == "" && t.Command == strings.ToLower(args[0]) {
+			return t.Command, args[1:], true
+		}
+		if t.Namespace != "" && len(args) > 1 &&
+			t.Command == strings.ToLower(args[0])+commandSeparator+strings.ToLower(args[1]) {
+			return t.Command, args[2:], true
+		}
+	}
+	return "", nil, false
 }

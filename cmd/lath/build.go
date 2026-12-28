@@ -153,6 +153,11 @@ func hashableFiles(dir string) ([]string, error) {
 			if path != dir && (strings.HasPrefix(d.Name(), ".") || strings.HasPrefix(d.Name(), "_")) {
 				return fs.SkipDir
 			}
+			// Run history, not source: it changes on every run and must
+			// never cause a rebuild.
+			if path == filepath.Join(dir, runsDirName) {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		name := d.Name()

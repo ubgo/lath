@@ -227,6 +227,21 @@ func run(args []string) int {
 		}
 		return runTarget(rest)
 
+	case VerbRuns, VerbResume, VerbSend, VerbUndo:
+		// Verbs on saved runs of flows: handed to the definition's flowrun,
+		// which owns the run store, behind the hidden flowArg.
+		targets, rejected, err := discover(definitionDir)
+		warnRejected(rejected)
+		if err != nil {
+			return reportDiscoveryError(err)
+		}
+		if !anySignature(targets, SigFlow) {
+			fmt.Fprintf(os.Stderr, "lath: `%s` acts on runs of flows, and this definition has none\n"+
+				"  a flow is an exported func(workflow.Ctx, In) (Out, error)\n", verb)
+			return exitUsage
+		}
+		return runTarget(append([]string{flowArg, string(verb)}, rest...))
+
 	case VerbRun:
 		targets, rejected, err := discover(definitionDir)
 		warnRejected(rejected)
@@ -585,6 +600,25 @@ func verbUsage(w io.Writer, v Verb) {
 				"Rerunning REPLAYS a step, it does not undo one. A step that has not\n"+
 				"declared itself safe to replay asks first.\n\n",
 			VerbTUI, VerbTUI, VerbTUI, VerbRun, debugFlag)
+	case VerbRuns, VerbResume, VerbSend, VerbUndo:
+		_, _ = fmt.Fprintf(w,
+			"usage: lath %s <run> [--from=<call>] [--dry-run]\n"+
+				"       lath %s <run> <signal> <value> [--no-resume]\n"+
+				"       lath %s <run> [--skip=<call>,...]\n"+
+				"       lath %s\n\n"+
+				"A flow is an exported func(workflow.Ctx, In) (Out, error) in ./%s, or a\n"+
+				"var made with workflow.Define. `lath %s <flow>` rehearses it and writes\n"+
+				"nothing; `lath %s <flow> --apply` runs it for real and keeps every call\n"+
+				"it made in ./%s/%s, so a stopped run carries on where it stopped.\n\n"+
+				"  %-7s lists the saved runs\n"+
+				"  %-7s continues a waiting run; a failed one runs again from the call\n"+
+				"          that failed, or from --from=<call>; --dry-run shows which\n"+
+				"          calls would run again\n"+
+				"  %-7s answers a waiting run, then continues it\n"+
+				"  %-7s undoes what a run made, newest first, and refuses a call it\n"+
+				"          cannot undo unless it is named in --skip\n",
+			VerbResume, VerbSend, VerbUndo, VerbRuns, definitionDir, VerbRun, VerbRun,
+			definitionDir, runsDirName, VerbRuns, VerbResume, VerbSend, VerbUndo)
 	case VerbCache:
 		_, _ = fmt.Fprintf(w, "usage: lath %s [%s|%s]\n\n", VerbCache, CacheActionPrune, CacheActionClean)
 		_, _ = fmt.Fprintf(w,
@@ -642,6 +676,14 @@ func verbDoc(v Verb) string {
 		return "print the lath version"
 	case VerbHelp:
 		return "print this help"
+	case VerbRuns:
+		return "list the saved runs of the definition's flows"
+	case VerbResume:
+		return "continue a flow's run that stopped, or rerun it --from a call"
+	case VerbSend:
+		return "answer a flow's run that waits for a signal"
+	case VerbUndo:
+		return "undo what a flow's run made, newest first"
 	default:
 		return ""
 	}

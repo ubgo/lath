@@ -6,6 +6,18 @@ Each module is versioned independently, because they are independently importabl
 
 ## [Unreleased]
 
+### Added
+
+- **Flows (experimental).** A target may be a flow: an exported `func(workflow.Ctx, In) (Out, error)`, or an exported variable made with `workflow.Define`, on `github.com/ubgo/workflow` v0.3. `lath run <flow>` rehearses it and changes nothing; `--apply` runs it and keeps every finished call in `.lath/runs/`. New commands `lath runs`, `lath resume <run>` (with `--from=<call>` and `--dry-run`), `lath send <run> <signal> <value>` and `lath undo <run>` (with `--skip=<call>`); `lath tui <flow>` stops before each call. See `docs/FLOWS.md`.
+- **`action`**, a new module: the `Action` type, a typed job with an optional dry run, undo and idempotency key, that never imports the workflow library.
+- **`actions`**, a new module: `git.ResolveCommit`, `docker.Build`, `Push`, `RunOnce`, `Start`, `WaitHealthy`, `StopPrevious` and `caddy.Route`.
+- **`flowrun`**, a new module: runs a definition's flows; imported only by the dispatcher lath generates.
+- `task check:contract` checks the three new modules against a local workflow checkout until they and workflow v0.3.0 are tagged.
+
+### Changed
+
+- `runs` is no longer a possible namespace: `.lath/runs/` holds run history, which lath neither discovers targets in nor hashes.
+
 ## [kit/v0.1.5] — 2026-12-06
 
 For a deploy driven through a build host: lath runs on one machine, the images are built on another, and the deploy's last hop must use a key that lives only in a password manager on the build host.

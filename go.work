@@ -13,6 +13,18 @@ go 1.24
 //	kit        github.com/ubgo/lath/kit        libraries, no lath dependency
 //	pipeline   github.com/ubgo/lath/pipeline   the Step contract, no dependency
 //	steps      github.com/ubgo/lath/steps      adapters: kit + pipeline
+//	action     github.com/ubgo/lath/action     the Action type, no dependency
+//	actions    github.com/ubgo/lath/actions    actions: action + kit
+//	flowrun    github.com/ubgo/lath/flowrun    runs flows: actions + workflow
+//
+// action, actions and flowrun are NOT listed below yet. Each requires a
+// version that has no tag (actions needs action v0.1.0, flowrun needs
+// github.com/ubgo/workflow v0.3.0), and a module-path pattern such as
+// github.com/ubgo/lath/... reads the go.mod of every required version, so one
+// unresolvable requirement breaks every command here. Until those tags exist
+// they are checked against a local workflow checkout with
+// `WORKFLOW_DIR=<path> task check:contract`, which writes its own go.work in
+// a temporary folder. Add them here, in that order, once each is tagged.
 //
 // example/ is a stand-in for a USER's repository: lath is a dependency of its
 // definition, not a sibling of its application.
