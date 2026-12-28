@@ -1,0 +1,409 @@
+package flowrun
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ubgo/lath/action"
+	workflow "github.com/ubgo/workflow"
+	"github.com/ubgo/workflow/undo"
+)
+
+// world is what the test actions touch: counters and a switch that makes
+// one of them fail.
+type world struct {
+	made    atomic.Int32 // real runs of "make"
+	shipped atomic.Int32
+	undone  []string
+	breakIt atomic.Bool
+}
+
+type shipIn struct {
+	Env   string `json:"env"`
+	Count int    `json:"count"`
+}
+
+func (w *world) actions() (action.Action[string, string], action.Action[string, string], action.Action[string, string]) {
+	mk := action.New("t.make", func(ctx context.Context, s string) (string, error) {
+		w.made.Add(1)
+		return "made-" + s, nil
+	}).WithDryRun(func(ctx context.Context, s string) (string, error) {
+		action.Logf(ctx, "would make %s", s)
+		return "made-" + s, nil
+	}).WithUndo(func(ctx context.Context, in, out string) error {
+		w.undone = append(w.undone, "make:"+out)
+		return nil
+	})
+	ship := action.New("t.ship", func(ctx context.Context, s string) (string, error) {
+		if w.breakIt.Load() {
+			return "", workflow.Permanent(errors.New("the target is down"))
+		}
+		w.shipped.Add(1)
+		return "shipped-" + s, nil
+	}).WithDryRun(func(ctx context.Context, s string) (string, error) {
+		action.Logf(ctx, "would ship %s", s)
+		return "shipped-" + s, nil
+	}).WithUndo(func(ctx context.Context, in, out string) error {
+		w.undone = append(w.undone, "ship:"+out)
+		return nil
+	})
+	bare := action.New("t.bare", func(ctx context.Context, s string) (string, error) { return s, nil }).
+		WithDryRun(func(ctx context.Context, s string) (string, error) { return s, nil })
+	return mk, ship, bare
+}
+
+var approve = workflow.NewSignal[bool]("approve")
+
+type harness struct {
+	t     *testing.T
+	w     *world
+	dir   string
+	out   bytes.Buffer
+	errw  bytes.Buffer
+	stdin string
+	tty   bool
+	flows map[string]Flow
+}
+
+func newHarness(t *testing.T) *harness {
+	h := &harness{t: t, w: &world{}, dir: filepath.Join(t.TempDir(), "runs")}
+	mk, ship, bare := h.w.actions()
+	deploy := func(ctx workflow.Ctx, in shipIn) (string, error) {
+		a, err := workflow.Do(ctx, "make", mk, in.Env)
+		if err != nil {
+			return "", err
+		}
+		b, err := workflow.Do(ctx, "ship", ship, a)
+		if err != nil {
+			return "", err
+		}
+		return b, nil
+	}
+	gated := func(ctx workflow.Ctx, env string) (string, error) {
+		a, err := workflow.Do(ctx, "make", mk, env)
+		if err != nil {
+			return "", err
+		}
+		if err := workflow.Event(ctx, "ask", "ship "+a+"? answer with approve"); err != nil {
+			return "", err
+		}
+		ok, err := workflow.Wait(ctx, "approve", approve)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", workflow.Permanent(errors.New("not approved"))
+		}
+		return workflow.Do(ctx, "ship", ship, a)
+	}
+	plain := func(ctx workflow.Ctx, env string) (string, error) {
+		a, err := workflow.Do(ctx, "make", mk, env)
+		if err != nil {
+			return "", err
+		}
+		return workflow.Do(ctx, "bare", bare, a)
+	}
+	h.flows = map[string]Flow{
+		"deploy": Define("deploy", deploy),
+		"gated":  Of(workflow.Define("gated", gated, workflow.Accepts(approve))),
+		"plain":  Define("plain", plain),
+	}
+	return h
+}
+
+func (h *harness) main(args ...string) int {
+	h.t.Helper()
+	h.out.Reset()
+	h.errw.Reset()
+	tty := h.tty
+	code := Main(context.Background(), Config{
+		Flows: h.flows, Dir: h.dir, Stdin: strings.NewReader(h.stdin), Stdout: &h.out, Stderr: &h.errw, Interactive: &tty,
+	}, args)
+	h.t.Logf("lath %s -> %d\n%s%s", strings.Join(args, " "), code, h.errw.String(), h.out.String())
+	return code
+}
+
+// runID is the run a real run printed.
+func (h *harness) runID() string {
+	h.t.Helper()
+	for _, line := range strings.Split(h.errw.String(), "\n") {
+		if rest, ok := strings.CutPrefix(line, "run "); ok {
+			id, _, _ := strings.Cut(rest, " ")
+			return strings.TrimSuffix(id, ":")
+		}
+	}
+	h.t.Fatalf("no run id in %q", h.errw.String())
+	return ""
+}
+
+func TestRehearsalWritesNothing(t *testing.T) {
+	h := newHarness(t)
+	if code := h.main("run", "deploy", "prod"); code != ExitOK {
+		t.Fatalf("exit %d", code)
+	}
+	if h.w.made.Load() != 0 || h.w.shipped.Load() != 0 {
+		t.Fatal("a rehearsal did the real thing")
+	}
+	if !strings.Contains(h.errw.String(), "would make prod") || !strings.Contains(h.errw.String(), "would ship made-prod") {
+		t.Fatalf("the rehearsal did not say what it would do: %q", h.errw.String())
+	}
+	if _, err := os.Stat(h.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a rehearsal wrote the runs folder: %v", err)
+	}
+}
+
+func TestApplyRunsAndKeepsHistory(t *testing.T) {
+	h := newHarness(t)
+	if code := h.main("run", "deploy", "prod", "--apply"); code != ExitOK {
+		t.Fatalf("exit %d", code)
+	}
+	if h.w.made.Load() != 1 || h.w.shipped.Load() != 1 {
+		t.Fatalf("made %d, shipped %d", h.w.made.Load(), h.w.shipped.Load())
+	}
+	if !strings.Contains(h.out.String(), `"shipped-made-prod"`) {
+		t.Fatalf("output %q", h.out.String())
+	}
+	b, err := os.ReadFile(filepath.Join(h.dir, ".gitignore"))
+	if err != nil || string(b) != "*\n" {
+		t.Fatalf("runs folder not ignored: %q %v", b, err)
+	}
+	if code := h.main("runs"); code != ExitOK || !strings.Contains(h.out.String(), "deploy") || !strings.Contains(h.out.String(), "done") {
+		t.Fatalf("runs listed %q", h.out.String())
+	}
+}
+
+func TestResumeAFailedRunSkipsFinishedCalls(t *testing.T) {
+	h := newHarness(t)
+	h.w.breakIt.Store(true)
+	if code := h.main("run", "deploy", "prod", "--apply"); code != ExitFailed {
+		t.Fatalf("exit %d", code)
+	}
+	id := h.runID()
+	if !strings.Contains(h.errw.String(), "lath resume "+id) {
+		t.Fatalf("no resume hint: %q", h.errw.String())
+	}
+	// The preview names what runs again, and changes nothing.
+	if code := h.main("resume", id, "--dry-run"); code != ExitOK || !strings.Contains(h.out.String(), "ship#0") {
+		t.Fatalf("preview %d %q", code, h.out.String())
+	}
+	if h.w.shipped.Load() != 0 {
+		t.Fatal("the preview ran a call")
+	}
+	h.w.breakIt.Store(false)
+	if code := h.main("resume", id); code != ExitOK {
+		t.Fatalf("resume exit %d", code)
+	}
+	if h.w.made.Load() != 1 || h.w.shipped.Load() != 1 {
+		t.Fatalf("made %d (want 1: not again), shipped %d", h.w.made.Load(), h.w.shipped.Load())
+	}
+	// --from runs a finished call again.
+	if code := h.main("resume", id, "--from=make#0"); code != ExitOK {
+		t.Fatalf("resume --from exit %d", code)
+	}
+	if h.w.made.Load() != 2 || h.w.shipped.Load() != 2 {
+		t.Fatalf("after --from: made %d, shipped %d", h.w.made.Load(), h.w.shipped.Load())
+	}
+}
+
+func TestWaitingRunIsAnsweredBySend(t *testing.T) {
+	h := newHarness(t)
+	if code := h.main("run", "gated", "prod", "--apply"); code != ExitWaiting {
+		t.Fatalf("exit %d", code)
+	}
+	id := h.runID()
+	if !strings.Contains(h.errw.String(), "lath send "+id+" approve <value>") {
+		t.Fatalf("no send hint: %q", h.errw.String())
+	}
+	if code := h.main("send", id, "approve", "nope"); code != ExitUsage {
+		t.Fatalf("a payload of the wrong type was accepted: %d", code)
+	}
+	if code := h.main("send", id, "approve", "true"); code != ExitOK {
+		t.Fatalf("send exit %d", code)
+	}
+	if h.w.made.Load() != 1 || h.w.shipped.Load() != 1 {
+		t.Fatalf("made %d, shipped %d", h.w.made.Load(), h.w.shipped.Load())
+	}
+}
+
+func TestTerminalAnswersAPrompt(t *testing.T) {
+	h := newHarness(t)
+	h.tty, h.stdin = true, "true\n"
+	if code := h.main("run", "gated", "prod", "--apply"); code != ExitOK {
+		t.Fatalf("exit %d", code)
+	}
+	if !strings.Contains(h.errw.String(), "ship made-prod? answer with approve") {
+		t.Fatalf("the prompt did not show the event: %q", h.errw.String())
+	}
+}
+
+func TestUndoNewestFirstAndRefusesUncovered(t *testing.T) {
+	h := newHarness(t)
+	if code := h.main("run", "deploy", "prod", "--apply"); code != ExitOK {
+		t.Fatalf("exit %d", code)
+	}
+	id := h.runID()
+	cfgUndo := func(args ...string) int {
+		mk, ship, _ := h.w.actions()
+		h.out.Reset()
+		h.errw.Reset()
+		f := false
+		ua, _ := undoableOf(mk)
+		ub, _ := undoableOf(ship)
+		code := Main(context.Background(), Config{Flows: h.flows, Dir: h.dir, Stdout: &h.out, Stderr: &h.errw, Interactive: &f, Stdin: strings.NewReader(""), Undo: append(ua, ub...)}, args)
+		t.Logf("lath %v -> %d\n%s", args, code, h.errw.String())
+		return code
+	}
+	if code := cfgUndo("undo", id); code != ExitOK {
+		t.Fatalf("undo exit %d", code)
+	}
+	if got := strings.Join(h.w.undone, ","); got != "ship:shipped-made-prod,make:made-prod" {
+		t.Fatalf("undone in order %q", got)
+	}
+	// The same command again finds the finished undo run and undoes nothing
+	// twice; resume of the undo run itself points at that command.
+	if code := cfgUndo("undo", id); code != ExitOK || len(h.w.undone) != 2 {
+		t.Fatalf("a second undo: exit %d, undone %v", code, h.w.undone)
+	}
+	if code := h.main("runs"); code != ExitOK {
+		t.Fatalf("runs exit %d", code)
+	}
+	undoRun := regexp.MustCompile(regexp.QuoteMeta(id) + `/undo-[0-9a-f]{16}`).FindString(h.out.String())
+	if undoRun == "" {
+		t.Fatalf("runs did not list the undo run: %q", h.out.String())
+	}
+	if code := h.main("resume", undoRun); code != ExitUsage || !strings.Contains(h.errw.String(), "lath undo "+id+", with the same --skip list") {
+		t.Fatalf("resume of an undo run: exit %d, %q", code, h.errw.String())
+	}
+	// A run with an effect that has no undo is refused, and nothing undone.
+	h.w.undone = nil
+	if code := h.main("run", "plain", "x", "--apply"); code != ExitOK {
+		t.Fatalf("exit %d", code)
+	}
+	id = h.runID()
+	if code := cfgUndo("undo", id); code != ExitFailed {
+		t.Fatalf("an uncovered undo exit %d", code)
+	}
+	if len(h.w.undone) != 0 {
+		t.Fatalf("a refused undo undid %v", h.w.undone)
+	}
+	if code := cfgUndo("undo", id, "--skip=bare#0"); code != ExitOK || strings.Join(h.w.undone, ",") != "make:made-x" {
+		t.Fatalf("undo --skip: %d %v", code, h.w.undone)
+	}
+}
+
+// TestUndoRefusals: undo refuses a run that has not stopped, saying how to
+// finish it, and an undo list with two actions of one name, saying which;
+// neither undoes anything.
+func TestUndoRefusals(t *testing.T) {
+	h := newHarness(t)
+	mk, _, _ := h.w.actions()
+	ua, _ := undoableOf(mk)
+	undoWith := func(own []undo.Action, args ...string) int {
+		h.out.Reset()
+		h.errw.Reset()
+		f := false
+		code := Main(context.Background(), Config{Flows: h.flows, Dir: h.dir, Stdout: &h.out, Stderr: &h.errw, Interactive: &f, Stdin: strings.NewReader(""), Undo: own}, args)
+		t.Logf("lath %v -> %d\n%s", args, code, h.errw.String())
+		return code
+	}
+	if code := h.main("run", "gated", "prod", "--apply"); code != ExitWaiting {
+		t.Fatalf("exit %d", code)
+	}
+	id := h.runID()
+	if code := undoWith(ua, "undo", id); code != ExitUsage ||
+		!strings.Contains(h.errw.String(), "is waiting") || !strings.Contains(h.errw.String(), "lath send "+id+" approve") {
+		t.Fatalf("undo of a waiting run: exit %d, %q", code, h.errw.String())
+	}
+	if code := h.main("send", id, "approve", "true"); code != ExitOK {
+		t.Fatalf("send exit %d", code)
+	}
+	if code := undoWith(append(ua, ua...), "undo", id); code != ExitUsage || !strings.Contains(h.errw.String(), "twice") {
+		t.Fatalf("two undo actions of one name: exit %d, %q", code, h.errw.String())
+	}
+	if code := undoWith(append(ua, Builtins()[0]), "undo", id); code != ExitUsage || !strings.Contains(h.errw.String(), "already undoes itself") {
+		t.Fatalf("an undo action lath already has: exit %d, %q", code, h.errw.String())
+	}
+	if len(h.w.undone) != 0 {
+		t.Fatalf("a refused undo undid %v", h.w.undone)
+	}
+	if code := undoWith(ua, "undo", id); code != ExitFailed { // ship has no undo
+		t.Fatalf("exit %d", code)
+	}
+}
+
+func TestSecondApplyIsLockedOut(t *testing.T) {
+	h := newHarness(t)
+	f := h.flows["deploy"]
+	e, err := newEnv(Config{Flows: h.flows, Dir: h.dir, Stderr: &h.errw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(h.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := e.lock(context.Background(), f, shipIn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if code := h.main("run", "deploy", "prod", "--apply"); code != ExitInternal || !strings.Contains(h.errw.String(), "holds") {
+		t.Fatalf("a second run was let in: %d", code)
+	}
+	if h.w.made.Load() != 0 {
+		t.Fatal("the locked-out run did something")
+	}
+}
+
+func TestTUIStopsAndTheRunResumes(t *testing.T) {
+	h := newHarness(t)
+	h.tty, h.stdin = true, "\nq\n"
+	h.main("tui", "deploy", "prod", "--apply")
+	if h.w.made.Load() != 1 || h.w.shipped.Load() != 0 {
+		t.Fatalf("after one step and q: made %d, shipped %d", h.w.made.Load(), h.w.shipped.Load())
+	}
+	id := h.runID()
+	h.tty, h.stdin = false, ""
+	if code := h.main("resume", id); code != ExitOK {
+		t.Fatalf("resume exit %d", code)
+	}
+	if h.w.made.Load() != 1 || h.w.shipped.Load() != 1 {
+		t.Fatalf("after resume: made %d, shipped %d", h.w.made.Load(), h.w.shipped.Load())
+	}
+}
+
+func TestModeEnvForcesARehearsal(t *testing.T) {
+	t.Setenv(ModeEnv, "dry-run")
+	h := newHarness(t)
+	if code := h.main("run", "deploy", "prod", "--apply"); code != ExitOK {
+		t.Fatalf("exit %d", code)
+	}
+	if h.w.made.Load() != 0 {
+		t.Fatal("--apply ran for real under LATH_MODE")
+	}
+}
+
+func TestRunIDsSortByTime(t *testing.T) {
+	e := &env{now: func() time.Time { return time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC) }}
+	id := e.newRunID("ops release")
+	if !strings.HasPrefix(id, "ops.release-20261228-100000-") || len(id) != len("ops.release-20261228-100000-")+6 {
+		t.Fatalf("id %q", id)
+	}
+}
+
+func TestUnknownRunAndFlow(t *testing.T) {
+	h := newHarness(t)
+	if code := h.main("resume", "nope"); code != ExitUsage {
+		t.Fatalf("resume of no run: %d", code)
+	}
+	if code := h.main("run", "nope"); code != ExitUsage {
+		t.Fatalf("run of no flow: %d", code)
+	}
+}
