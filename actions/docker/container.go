@@ -109,6 +109,11 @@ func (in StartInput) check() error {
 		return fmt.Errorf("docker.start: Image is required")
 	case in.Labels[AppLabel] != "":
 		return fmt.Errorf("docker.start: the %s label is set by Start itself; remove it from Labels", AppLabel)
+	case in.release() == "latest":
+		// A moving tag names no one release: the next deploy of a new
+		// latest would find app-latest running the same image name and
+		// keep the old container.
+		return fmt.Errorf("docker.start: release \"latest\" names no one release; tag the image by commit or set Release")
 	case strings.Contains(in.release(), nameSeparator):
 		// StopPrevious tells this app's releases from another app's that
 		// starts with the same name (api and api-worker) by the release
@@ -175,7 +180,7 @@ var Start = action.New("docker.start", func(ctx context.Context, in StartInput) 
 
 func undoStart(ctx context.Context, r runner.Runner, in StartInput, out App) error {
 	if !out.Created {
-		action.Logf(ctx, "leaving %s running: it was already running when this deploy started it", out.Container)
+		action.Logf(ctx, "leaving %s running: it was already running when Start looked (a redeploy of this release, or a retry after a crash); remove it by hand if this deploy started it", out.Container)
 		return nil
 	}
 	return remove(ctx, r, out.Container, in.StopTimeout)
@@ -188,6 +193,11 @@ func start(ctx context.Context, r runner.Runner, in StartInput) (App, error) {
 	app := in.app()
 	quiet := dockerkit.On(r)
 	if st, err := quiet.Inspect(ctx, app.Container); err == nil {
+		// The name holds the release, but only a container lath started for
+		// this app, from this image, is ours to keep or clear.
+		if err := owned(ctx, quiet, app.Container, in); err != nil {
+			return App{}, err
+		}
 		if st.Running {
 			action.Logf(ctx, "%s is already running %s; keeping it as it is (its settings are not changed)", app.Container, r.Describe())
 			return app, nil
@@ -204,6 +214,35 @@ func start(ctx context.Context, r runner.Runner, in StartInput) (App, error) {
 	}
 	app.Created = true
 	return app, nil
+}
+
+// ErrNotOurs: a container with the release's name exists that lath did not
+// start for this app from this image.
+var ErrNotOurs = errors.New("docker.start: the container's name is taken")
+
+type notOurs struct{ name, why string }
+
+func (n notOurs) Error() string {
+	return fmt.Sprintf("%v: %s %s; remove it by hand, or deploy under another Release", ErrNotOurs, n.name, n.why)
+}
+func (n notOurs) Unwrap() error   { return ErrNotOurs }
+func (n notOurs) Permanent() bool { return true }
+
+// owned checks that an existing container of this name carries this app's
+// label and runs in.Image.
+func owned(ctx context.Context, c dockerkit.Client, name string, in StartInput) error {
+	got, err := c.InspectField(ctx, name, `{{index .Config.Labels "`+AppLabel+`"}}|{{.Config.Image}}`)
+	if err != nil {
+		return fmt.Errorf("docker.start: inspecting %s: %w", name, err)
+	}
+	app, image, _ := strings.Cut(got, "|")
+	switch {
+	case app != in.Name:
+		return notOurs{name, fmt.Sprintf("was not started by lath for %s (label %s=%q)", in.Name, AppLabel, app)}
+	case image != string(in.Image):
+		return notOurs{name, fmt.Sprintf("runs %s, not %s", image, in.Image)}
+	}
+	return nil
 }
 
 // remove stops and removes a container, treating "not there" as done.
@@ -277,7 +316,8 @@ func (u unhealthy) Permanent() bool { return true }
 // It is not made with action.Read, although it only looks: a read-only call
 // runs for real in a rehearsal, and this one would wait for a container the
 // rehearsal never started. Its undo does nothing instead, so undoing a deploy
-// does not stop at it.
+// does not stop at it. It is declared keyed (WithKey) for the same reason: a
+// try cut off by a crash made nothing either, so undo need not refuse it.
 var WaitHealthy = action.New("docker.wait-healthy", func(ctx context.Context, in HealthInput) (App, error) {
 	return waitHealthy(ctx, where.On(in.App.On), in, time.Now)
 }).WithDryRun(func(ctx context.Context, in HealthInput) (App, error) {
@@ -287,7 +327,7 @@ var WaitHealthy = action.New("docker.wait-healthy", func(ctx context.Context, in
 	}
 	action.Logf(ctx, "would wait for %s to work (%s), up to %s", in.App.Container, how, orDefault(in.Timeout, DefaultHealthTimeout))
 	return in.App, nil
-}).WithUndo(func(context.Context, HealthInput, App) error { return nil })
+}).WithUndo(func(context.Context, HealthInput, App) error { return nil }).WithKey()
 
 func orDefault(d, def time.Duration) time.Duration {
 	if d <= 0 {
@@ -306,7 +346,11 @@ func waitHealthy(ctx context.Context, r runner.Runner, in HealthInput, now func(
 	if in.Probe != "" {
 		url := strings.ReplaceAll(in.Probe, "%s", name)
 		if err := wait.HTTPOK(ctx, url, wait.Timeout(timeout)); err != nil {
-			return App{}, fmt.Errorf("docker.wait-healthy: %s: %w", name, err)
+			if ctx.Err() != nil {
+				return App{}, fmt.Errorf("docker.wait-healthy: %s: %w", name, err)
+			}
+			// Definite, as below: the probe ran its course and changed nothing.
+			return App{}, unhealthy{fmt.Sprintf("docker.wait-healthy: %s did not answer %s: %v", name, url, err)}
 		}
 		return in.App, nil
 	}
@@ -328,6 +372,12 @@ func waitHealthy(ctx context.Context, r runner.Runner, in HealthInput, now func(
 		if baseRestarts < 0 {
 			baseRestarts = st.RestartCount
 		}
+		// A restart resets health to starting, so a crash loop is looked
+		// for first, or a container with a healthcheck would loop unseen
+		// until the timeout.
+		if st.Restarting || st.RestartCount > baseRestarts {
+			return false, unhealthy{fmt.Sprintf("%s is crash-looping (%d restart(s), last exit %d)", name, st.RestartCount, st.ExitCode)}
+		}
 		switch st.Health {
 		case dockerkit.HealthUnhealthy:
 			return false, unhealthy{name + " reports unhealthy"}
@@ -337,8 +387,6 @@ func waitHealthy(ctx context.Context, r runner.Runner, in HealthInput, now func(
 			return false, nil
 		}
 		switch {
-		case st.Restarting || st.RestartCount > baseRestarts:
-			return false, unhealthy{fmt.Sprintf("%s is crash-looping (%d restart(s), last exit %d)", name, st.RestartCount, st.ExitCode)}
 		case !st.Running && st.ExitCode != 0:
 			return false, unhealthy{fmt.Sprintf("%s exited with code %d", name, st.ExitCode)}
 		case !st.Running:
@@ -357,7 +405,12 @@ func waitHealthy(ctx context.Context, r runner.Runner, in HealthInput, now func(
 		if errors.As(err, &u) {
 			return App{}, u
 		}
-		return App{}, fmt.Errorf("docker.wait-healthy: %s did not start working: %w", name, err)
+		if ctx.Err() != nil {
+			return App{}, fmt.Errorf("docker.wait-healthy: %s: %w", name, err)
+		}
+		// A definite answer, not an unknown one: the wait ran its course, and
+		// a wait changes nothing, so undo need not stop at this call.
+		return App{}, unhealthy{fmt.Sprintf("docker.wait-healthy: %s did not start working: %v", name, err)}
 	}
 	action.Logf(ctx, "%s works", name)
 	return in.App, nil

@@ -50,14 +50,22 @@ func (e *env) runVerb(ctx context.Context, args []string, step bool) (int, error
 		_, _ = fmt.Fprintf(e.errw, "lath: %s=%s: rehearsing, --apply ignored\n", ModeEnv, mode)
 		apply = false
 	}
-	if !apply {
-		return e.rehearse(ctx, f, in, id, step)
-	}
 	if named && id == "" {
 		return ExitUsage, usagef("--run needs =<id>")
 	}
+	if !apply {
+		return e.rehearse(ctx, f, in, id, step)
+	}
 	if id == "" {
 		id = e.newRunID(f.Name())
+	} else if st, err := e.storeOf(workflow.RunID(id)); err == nil {
+		// A saved run goes on only through lath resume, which checks it is
+		// the newest of its flow and says what it would do.
+		_, verr := st.View(ctx, workflow.RunID(id))
+		_ = st.Close()
+		if verr == nil {
+			return ExitUsage, usagef("run %s already exists; carry it on with: lath resume %s", id, id)
+		}
 	}
 	return e.apply(ctx, f, in, workflow.RunID(id), "", step)
 }
@@ -78,16 +86,18 @@ func (e *env) rehearse(ctx context.Context, f Flow, in any, label string, step b
 	if label != "" {
 		opts = append(opts, workflow.RunIDOf(workflow.RunID(label)))
 	}
-	ctx, opts = e.stepping(ctx, step, opts)
+	ctx, opts, stop := e.stepping(ctx, step, opts)
+	defer stop()
 	out, err := f.sealed().exec(action.WithLog(ctx, e.errw), in, opts...)
+	// Stopped by the person first: a stop at a prompt may end as waiting.
+	if err != nil && ctx.Err() != nil {
+		_, _ = fmt.Fprintln(e.errw, "rehearsal stopped")
+		return ExitStopped, nil
+	}
 	var re *workflow.RunError
 	if errors.As(err, &re) && re.Status == workflow.StatusWaiting {
 		_, _ = fmt.Fprintf(e.errw, "the rehearsal stops here: a real run would wait (%v)\n", re.Err)
 		return ExitOK, nil
-	}
-	if err != nil && ctx.Err() != nil {
-		_, _ = fmt.Fprintln(e.errw, "rehearsal stopped")
-		return ExitStopped, nil
 	}
 	if err != nil {
 		if errors.Is(err, workflow.ErrNoDryRun) {
@@ -124,7 +134,8 @@ func (e *env) applyOn(ctx context.Context, store *filestore.Store, f Flow, in an
 	} else {
 		_, _ = fmt.Fprintf(e.errw, "run %s (%s)\n", id, f.Name())
 	}
-	ctx, opts = e.stepping(ctx, step, opts)
+	ctx, opts, stop := e.stepping(ctx, step, opts)
+	defer stop()
 	out, err := f.sealed().exec(action.WithLog(ctx, e.errw), in, opts...)
 	code, rerr := e.report(ctx, store, id, out, err)
 	if step && e.tty {
@@ -140,12 +151,21 @@ func (e *env) report(ctx context.Context, store *filestore.Store, id workflow.Ru
 		_, _ = fmt.Fprintf(e.errw, "run %s: done\n", id)
 		return ExitOK, nil
 	}
+	if ctx.Err() != nil {
+		// Stopped on purpose (q in the tui, Ctrl-C): not a fault, even when
+		// the stop came at a prompt and the run was left waiting.
+		_, _ = fmt.Fprintf(e.errw, "run %s: stopped; continue it with: lath resume %s\n", id, id)
+		return ExitStopped, nil
+	}
 	var re *workflow.RunError
 	if !errors.As(err, &re) {
-		if ctx.Err() != nil {
-			// Stopped on purpose (q in the tui, Ctrl-C): not a fault.
-			_, _ = fmt.Fprintf(e.errw, "run %s: stopped; continue it with: lath resume %s\n", id, id)
-			return ExitStopped, nil
+		if errors.Is(err, workflow.ErrKeyConflict) {
+			return ExitUsage, usagef("run %s already exists with another input; leave out --run, or pick another id: %v", id, err)
+		}
+		if errors.Is(err, workflow.ErrMisuse) || errors.Is(err, journal.ErrNotFound) {
+			// A --from that names no call, an id the store refuses: a
+			// mistake in the command line, not lath failing.
+			return ExitUsage, usagef("run %s: %v", id, err)
 		}
 		return ExitInternal, err
 	}
@@ -201,7 +221,9 @@ func (e *env) store() (*filestore.Store, error) {
 
 // runsDir makes the runs folder when it is missing: private to the user, and
 // ignored by git. A folder that exists (LATH_RUNS may name any) is used as it
-// is. It runs before the lock is taken in the folder, so lath makes it.
+// is: it may be a repository's root, where a .gitignore of * would hide the
+// whole repository. It runs before the lock is taken in the folder, so lath
+// makes it.
 func (e *env) runsDir() error {
 	if _, err := os.Stat(e.dir); err == nil {
 		return nil
@@ -264,7 +286,11 @@ func (e *env) answers(ctx context.Context, w workflow.Waiting) ([]byte, error) {
 	if w.Event != "" {
 		_, _ = fmt.Fprintf(e.errw, "%s\n", w.Event)
 	}
-	line, err := e.readLine(fmt.Sprintf("answer %s (JSON or text; empty to leave it waiting): ", w.Signal))
+	line, err := e.readLine(ctx, fmt.Sprintf("answer %s (JSON or text; empty leaves it waiting; q stops; \"q\" sends the text q): ", w.Signal))
+	if line == "q" {
+		e.stop() // as Ctrl-C: the run stops, lath exits 130
+		return nil, context.Canceled
+	}
 	if err != nil || line == "" {
 		return nil, workflow.ErrWaiting
 	}

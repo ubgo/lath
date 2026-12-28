@@ -434,8 +434,8 @@ func AlsoNot(ctx state.Ctx, in Input) (Output, error) { return Output{}, nil }
 			t.Errorf("%s in the run store was discovered as a target", tg.Func)
 		}
 	}
-	if len(rejected) != 2 || !strings.Contains(strings.Join(rejected, ""), "NotAFlow") || !strings.Contains(strings.Join(rejected, ""), "AlsoNot") {
-		t.Errorf("rejected = %q, want NotAFlow and AlsoNot", rejected)
+	if len(rejected) != 3 || !strings.Contains(strings.Join(rejected, ""), "NotAFlow") || !strings.Contains(strings.Join(rejected, ""), "AlsoNot") || !strings.Contains(strings.Join(rejected, ""), runsDirName+"/: holds run history") {
+		t.Errorf("rejected = %q, want NotAFlow, AlsoNot and the runs folder", rejected)
 	}
 }
 

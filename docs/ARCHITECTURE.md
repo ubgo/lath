@@ -310,7 +310,7 @@ Windows cannot replace a process image, so `exec_other.go` spawns a child and pr
 
 ### Exit codes are distinct
 
-`2` usage · `3` definition did not compile · `4` the command failed · `1` internal error. A wrapper script can tell a definition bug (fix the file) from an operational failure (a retry may help) without parsing output. The generated dispatcher is handed the same numbers rather than hardcoding its own, so the two cannot drift.
+`2` usage · `3` definition did not compile · `4` the command failed · `1` internal error. A wrapper script can tell a definition bug (fix the file) from an operational failure (a retry may help) without parsing output. The generated dispatcher is handed the same numbers rather than hardcoding its own, so the two cannot drift. Flows add two codes of their own, from `flowrun` (which keeps 1, 2 and 4 with the same meaning): `5` the run waits for a signal or a time, and `130` the person stopped it (`q` or Ctrl-C).
 
 On a compile failure the runner prints nothing of its own. The compiler already emitted the diagnostic, and restating it would push the useful line up-screen.
 

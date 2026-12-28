@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -18,10 +19,17 @@ import (
 	"github.com/ubgo/workflow/undo"
 )
 
-// runsVerb is `runs [flow]`: the saved runs, oldest first.
+// runsVerb is `runs [flow]`: the saved runs, oldest first. The flow is named
+// as it is typed (`lath runs ops release`) or as it is saved (ops.release).
 func (e *env) runsVerb(ctx context.Context, args []string) (int, error) {
-	if len(args) > 1 {
-		return ExitUsage, usagef("runs takes at most a flow's name")
+	if len(args) > 0 {
+		// A flow made with workflow.Define keeps the name given there, which
+		// may differ from the command that runs it ("ops release").
+		if f, ok := e.cfg.Flows[strings.Join(args, " ")]; ok {
+			args = []string{f.Name()}
+		} else {
+			args = []string{strings.Join(args, ".")}
+		}
 	}
 	store := filestore.Dir(e.dir)
 	defer func() { _ = store.Close() }()
@@ -30,19 +38,25 @@ func (e *env) runsVerb(ctx context.Context, args []string) (int, error) {
 		return ExitInternal, err
 	}
 	var views []journal.View
+	code := ExitOK
 	for _, id := range ids {
 		v, err := store.View(ctx, id)
 		if err != nil {
-			return ExitInternal, err
+			// One damaged run must not hide the others.
+			_, _ = fmt.Fprintf(e.errw, "lath: run %s cannot be read: %v\n", id, err)
+			code = ExitInternal
+			continue
 		}
-		if len(args) == 1 && v.Flow != args[0] && !strings.HasPrefix(string(v.Run), args[0]) {
+		if len(args) == 1 && !strings.EqualFold(v.Flow, args[0]) && string(v.Run) != args[0] {
 			continue
 		}
 		views = append(views, v)
 	}
 	if len(views) == 0 {
-		_, _ = fmt.Fprintf(e.errw, "no runs in %s\n", e.dir)
-		return ExitOK, nil
+		if code == ExitOK {
+			_, _ = fmt.Fprintf(e.errw, "no runs in %s\n", e.dir)
+		}
+		return code, nil
 	}
 	slices.SortStableFunc(views, func(a, b journal.View) int { return a.Created.Compare(b.Created) })
 	w := tabwriter.NewWriter(e.out, 0, 4, 2, ' ', 0)
@@ -50,10 +64,12 @@ func (e *env) runsVerb(ctx context.Context, args []string) (int, error) {
 	for _, v := range views {
 		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", v.Run, v.Flow, v.Status, v.Created.Local().Format(time.DateTime), noteOf(v))
 	}
-	return ExitOK, w.Flush()
+	if err := w.Flush(); err != nil {
+		return ExitInternal, err
+	}
+	return code, nil
 }
 
-// noteOf is what a person should know about a run in a listing.
 // noteWidth is how much of an error the runs listing shows; lath resume
 // --dry-run and the run's own output have all of it.
 const noteWidth = 80
@@ -70,6 +86,7 @@ func oneLine(s string, width int) string {
 	return s
 }
 
+// noteOf is what a person should know about a run in a listing.
 func noteOf(v journal.View) string {
 	switch v.Status {
 	case journal.RunWaiting:
@@ -122,6 +139,16 @@ func (e *env) open(ctx context.Context, store *filestore.Store, id workflow.RunI
 	return v, f, in, nil
 }
 
+// refuseUnderMode refuses a verb that changes things while LATH_MODE asks
+// for a rehearsal (lath plan, lath dry-run): resume has --dry-run for that,
+// and send and undo have no rehearsal.
+func refuseUnderMode(verb string) error {
+	if mode := os.Getenv(ModeEnv); mode != "" {
+		return usagef("%s=%s asks for a rehearsal, and lath %s changes things; unset it to %s for real", ModeEnv, mode, verb, verb)
+	}
+	return nil
+}
+
 // openCode is the exit code of an open error: a usage mistake (no such run,
 // a definition that changed) or a store that could not be read.
 func openCode(err error) int {
@@ -137,6 +164,7 @@ const (
 	dryRunFlag   = "dry-run"
 	noResumeFlag = "no-resume"
 	skipFlag     = "skip"
+	olderFlag    = "older"
 )
 
 // resumeVerb is `resume <run> [--from=<call>] [--dry-run]`.
@@ -151,6 +179,10 @@ func (e *env) resumeVerb(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return ExitUsage, err
 	}
+	older, args, err := takeSwitch(args, olderFlag)
+	if err != nil {
+		return ExitUsage, err
+	}
 	if len(args) != 1 {
 		return ExitUsage, usagef("resume takes one run id")
 	}
@@ -159,13 +191,13 @@ func (e *env) resumeVerb(ctx context.Context, args []string) (int, error) {
 	}
 	id := workflow.RunID(args[0])
 	if target, ok := undoTarget(id); ok {
-		// The undo run's name holds the --skip list it ran with, which the
-		// run does not keep, so only the same undo command finds it again.
-		return ExitUsage, usagef("%s is an undo run; it carries on when the same command runs again: lath undo %s, with the same --skip list", id, target)
+		// An undo run undoes one effect; undo.Run finds it again from the
+		// run it belongs to and carries on where it stopped.
+		return ExitUsage, usagef("%s is an undo run; it carries on when lath undo runs again: lath undo %s", id, target)
 	}
-	store, err := e.store()
+	store, err := e.storeOf(id)
 	if err != nil {
-		return ExitInternal, err
+		return openCode(err), err
 	}
 	defer func() { _ = store.Close() }()
 	v, f, in, err := e.open(ctx, store, id)
@@ -189,6 +221,9 @@ func (e *env) resumeVerb(ctx context.Context, args []string) (int, error) {
 	if dry {
 		return e.previewResume(ctx, store, v, from)
 	}
+	if err := refuseUnderMode("resume"); err != nil {
+		return ExitUsage, err
+	}
 	unlock, err := e.lock(ctx, f, in)
 	if err != nil {
 		return ExitInternal, err
@@ -203,6 +238,9 @@ func (e *env) resumeVerb(ctx context.Context, args []string) (int, error) {
 	}
 	if now.Status != v.Status || now.Attempt != v.Attempt || now.Generation != v.Generation {
 		return ExitUsage, usagef("run %s changed while this resume waited (now %s); look at lath runs, then resume again if needed", id, now.Status)
+	}
+	if err := e.refuseOlder(ctx, store, now, "resume", older); err != nil {
+		return openCode(err), err
 	}
 	return e.applyOn(ctx, store, f, in, id, from, false)
 }
@@ -260,7 +298,14 @@ func (e *env) previewResume(ctx context.Context, store *filestore.Store, v journ
 // sendVerb is `send <run> <signal> <value> [--no-resume]`: it keeps the
 // signal in the run's inbox, then continues the run unless told not to.
 func (e *env) sendVerb(ctx context.Context, args []string) (int, error) {
+	if err := refuseUnderMode("send"); err != nil {
+		return ExitUsage, err
+	}
 	noResume, args, err := takeSwitch(args, noResumeFlag)
+	if err != nil {
+		return ExitUsage, err
+	}
+	older, args, err := takeSwitch(args, olderFlag)
 	if err != nil {
 		return ExitUsage, err
 	}
@@ -268,9 +313,12 @@ func (e *env) sendVerb(ctx context.Context, args []string) (int, error) {
 		return ExitUsage, usagef("send takes a run id, a signal and a value")
 	}
 	id, signal, payload := workflow.RunID(args[0]), args[1], payloadOf(args[2])
-	store, err := e.store()
+	if _, ok := undoTarget(id); ok {
+		return ExitUsage, usagef("%s is an undo run; it takes no signal", id)
+	}
+	store, err := e.storeOf(id)
 	if err != nil {
-		return ExitInternal, err
+		return openCode(err), err
 	}
 	defer func() { _ = store.Close() }()
 	v, f, in, err := e.open(ctx, store, id)
@@ -282,6 +330,12 @@ func (e *env) sendVerb(ctx context.Context, args []string) (int, error) {
 	}
 	if err := f.sealed().checkSignal(signal, payload); err != nil {
 		return ExitUsage, err
+	}
+	if !noResume {
+		// Asked before the signal is kept, so a refusal changes nothing.
+		if err := e.refuseOlder(ctx, store, v, "send", older); err != nil {
+			return openCode(err), err
+		}
 	}
 	if err := store.Deliver(ctx, id, journal.Record{ID: signal, Output: payload, Codec: journal.JSONCodec, Writer: "lath send", At: e.now()}); err != nil {
 		return ExitInternal, err
@@ -295,16 +349,34 @@ func (e *env) sendVerb(ctx context.Context, args []string) (int, error) {
 		return ExitInternal, fmt.Errorf("the signal is kept, but the run could not be continued: %w", err)
 	}
 	defer unlock()
+	// Read again under the lock: the run may have ended since it was read.
+	if v, err = store.View(ctx, id); err != nil {
+		return ExitInternal, err
+	}
+	if v.Status.Stopped() {
+		_, _ = fmt.Fprintf(e.errw, "run %s ended (%s) before it could take the signal; nothing more to do\n", id, v.Status)
+		return ExitOK, nil
+	}
 	return e.applyOn(ctx, store, f, in, id, "", false)
 }
 
 // undoVerb is `undo <run> [--skip=<call>,...]`: it undoes what the run made,
-// newest first, as a run of its own (<run>/undo-<hash>), so an undo that
-// stops halfway continues where it stopped when the same command (the same
-// --skip list) runs again. It refuses, undoing
+// newest first, each effect by a run of its own (<run>/undo-<hash>), so an
+// undo that stops halfway continues where it stopped when lath undo runs
+// again, and never undoes one effect twice. It refuses, undoing
 // nothing, while any effect has no undo, unless --skip names it.
 func (e *env) undoVerb(ctx context.Context, args []string) (int, error) {
-	values, _, args := takeFlags(args, skipFlag)
+	if err := refuseUnderMode("undo"); err != nil {
+		return ExitUsage, err
+	}
+	older, args, err := takeSwitch(args, olderFlag)
+	if err != nil {
+		return ExitUsage, err
+	}
+	values, hasSkip, args := takeFlags(args, skipFlag)
+	if hasSkip && len(values) == 0 {
+		return ExitUsage, usagef("--skip needs =<call>[,<call>...]")
+	}
 	var skips []string
 	for _, v := range values {
 		if v == "" {
@@ -316,20 +388,34 @@ func (e *env) undoVerb(ctx context.Context, args []string) (int, error) {
 		return ExitUsage, usagef("undo takes one run id")
 	}
 	id := workflow.RunID(args[0])
-	store, err := e.store()
+	if target, ok := undoTarget(id); ok {
+		return ExitUsage, usagef("%s is an undo run; to carry it on, undo the run it belongs to: lath undo %s", id, target)
+	}
+	store, err := e.storeOf(id)
 	if err != nil {
-		return ExitInternal, err
+		return openCode(err), err
 	}
 	defer func() { _ = store.Close() }()
+	// Undo needs only the saved calls and the undo actions, so a run whose
+	// flow was renamed, removed or changed its input can still be undone.
+	// Only the lock needs the flow: without it, the runs folder's lock is
+	// taken, which does not hold off a run of the flow on another machine.
+	var flow string
 	v, f, in, err := e.open(ctx, store, id)
-	if err != nil {
+	switch {
+	case err == nil:
+		flow = f.Name()
+	case errors.Is(err, ErrUsage) && v.Flow != "":
+		flow, in = v.Flow, nil
+		_, _ = fmt.Fprintf(e.errw, "note: %v; undoing it from its saved calls under this folder's lock only, so make sure no run of %s is under way on another machine\n", err, v.Flow)
+	default:
 		return openCode(err), err
 	}
 	actions, err := undoActions(e.cfg.Undo)
 	if err != nil {
 		return ExitUsage, err
 	}
-	unlock, err := e.lock(ctx, f, in)
+	unlock, err := e.lockFlow(ctx, flow, in)
 	if err != nil {
 		return ExitInternal, err
 	}
@@ -344,6 +430,19 @@ func (e *env) undoVerb(ctx context.Context, args []string) (int, error) {
 		return ExitUsage, usagef("run %s is %s, so it may still change things; finish it first (%s), then undo it",
 			id, v.Status, finishHint(v))
 	}
+	// A later run of the same flow may use what this one made (it found the
+	// release running, or rewrote the site file), so undoing an older run
+	// could take the live one down. The person decides, with --older.
+	if !older {
+		later, err := laterRuns(ctx, store, v)
+		if err != nil {
+			return ExitInternal, err
+		}
+		if len(later) > 0 {
+			return ExitUsage, usagef("run %s is not the newest %s run (later: %s); what it made may now serve them. Undo the later runs first, then pass --older; or check by hand and pass --older",
+				id, v.Flow, strings.Join(later, ", "))
+		}
+	}
 	for _, r := range v.Records {
 		if r.Action == docker.StopPrevious.Name() && slices.Contains(skips, r.Key) {
 			_, _ = fmt.Fprintf(e.errw, "note: %s already removed the old release; undoing what replaced it leaves nothing serving until you deploy the old release again\n", r.Key)
@@ -356,8 +455,14 @@ func (e *env) undoVerb(ctx context.Context, args []string) (int, error) {
 		_, _ = fmt.Fprintf(e.errw, "  undone %s\n", k)
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			// Stopped by the person; what was undone is listed above, and
+			// lath undo carries on from there.
+			_, _ = fmt.Fprintf(e.errw, "undo stopped; carry it on with: lath undo %s\n", id)
+			return ExitStopped, nil
+		}
 		if errors.Is(err, undo.ErrNotCovered) {
-			_, _ = fmt.Fprintln(e.errw, "nothing was undone; undo those by hand and name them with --skip=<call>, or give their actions an undo")
+			_, _ = fmt.Fprintln(e.errw, "nothing was undone; for each call listed, look at what it left (a call a crash cut off may have made something) and undo that by hand, then name the call with --skip=<call>; or give its action an undo")
 			return ExitFailed, err
 		}
 		if errors.Is(err, workflow.ErrMisuse) {
@@ -365,13 +470,61 @@ func (e *env) undoVerb(ctx context.Context, args []string) (int, error) {
 		}
 		var re *workflow.RunError
 		if errors.As(err, &re) {
-			_, _ = fmt.Fprintf(e.errw, "the undo stopped; after fixing the cause run the same command again (the same --skip list): lath undo %s\n", id)
+			_, _ = fmt.Fprintf(e.errw, "the undo stopped; after fixing the cause run it again: lath undo %s\n", id)
 			return ExitFailed, err
 		}
 		return ExitInternal, err
 	}
 	_, _ = fmt.Fprintf(e.errw, "run %s: undone (%d)\n", id, len(res.Undone))
 	return ExitOK, nil
+}
+
+// refuseOlder refuses to carry on a run that is not the newest of its flow
+// unless --older: going on could route traffic back to what it made and stop
+// what a later run deployed.
+func (e *env) refuseOlder(ctx context.Context, store *filestore.Store, v journal.View, verb string, older bool) error {
+	if older {
+		return nil
+	}
+	later, err := laterRuns(ctx, store, v)
+	if err != nil {
+		return err
+	}
+	if len(later) > 0 {
+		return usagef("run %s is not the newest %s run (later: %s); carrying it on could take over from them. Check by hand, then pass --older to %s it",
+			v.Run, v.Flow, strings.Join(later, ", "), verb)
+	}
+	return nil
+}
+
+// laterRuns lists the runs of v's flow started after v that made something
+// (a call that is not read-only). Whether they were undone since is not
+// known here, so the person checks and passes --older.
+func laterRuns(ctx context.Context, store *filestore.Store, v journal.View) ([]string, error) {
+	ids, err := store.Runs()
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, id := range ids {
+		if _, ok := undoTarget(id); ok || id == v.Run {
+			continue
+		}
+		o, err := store.View(ctx, id)
+		if err != nil {
+			continue // runs reports it; a damaged run blocks nothing here
+		}
+		if o.Flow != v.Flow || !o.Created.After(v.Created) {
+			continue
+		}
+		for _, r := range o.Records {
+			if r.Kind == journal.KindDo && !r.ReadOnly {
+				out = append(out, string(o.Run))
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 // undoActions is Builtins plus the definition's own, refusing two with one
@@ -400,8 +553,8 @@ func undoActions(own []undo.Action) ([]undo.Action, error) {
 	return out, nil
 }
 
-// undoRunName matches the run id undo.Run gives an undo run: the target's
-// id, "/undo-" and 16 hex digits, or "undo-" and 32 when that is too long.
+// undoRunName matches the run id undo.Run gives the run that undoes one
+// effect: the id of the run that made it, "/undo-" and 16 hex digits, or "undo-" and 32 when that is too long.
 var undoRunName = regexp.MustCompile(`^(?:(.+)/)?undo-([0-9a-f]{16}|[0-9a-f]{32})$`)
 
 // undoTarget reports whether id is an undo run, and the run it undoes when
@@ -434,9 +587,19 @@ func Builtins() []undo.Action {
 			out = append(out, a)
 		}
 	}
-	add(undo.Undoable[docker.BuildInput, docker.Image](docker.Build))
+	add(undo.Undoable[docker.BuildInput, docker.Built](docker.Build))
 	add(undo.Undoable[docker.StartInput, docker.App](docker.Start))
 	add(undo.Undoable[docker.HealthInput, docker.App](docker.WaitHealthy))
 	add(undo.Undoable[caddy.RouteInput, caddy.Routed](caddy.Route))
 	return out
+}
+
+// storeOf opens the store for a verb on a saved run. With no runs folder yet
+// there is no such run, and nothing is created to say so: resume --dry-run,
+// send and undo write nothing for a run that does not exist.
+func (e *env) storeOf(id workflow.RunID) (*filestore.Store, error) {
+	if _, err := os.Stat(e.dir); errors.Is(err, os.ErrNotExist) {
+		return nil, usagef("no run %s in %s (lath runs lists them)", id, e.dir)
+	}
+	return filestore.Dir(e.dir), nil
 }

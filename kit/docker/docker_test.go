@@ -768,6 +768,12 @@ func TestRemoveImageClassifiesDockersRefusals(t *testing.T) {
 				`"ghcr.io/acme/app:eaea317" (must force) - container 9f2 is being used by it`,
 			docker.ErrImageInUse,
 		},
+		{
+			"held by a container, newer daemon",
+			`Error response from daemon: conflict: unable to delete ghcr.io/acme/app:eaea317 ` +
+				`(must be forced) - container b26 is using its referenced image 6b7`,
+			docker.ErrImageInUse,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -482,6 +482,8 @@ var (
 const (
 	stderrNoSuchImage = "no such image"
 	stderrImageInUse  = "is being used by"
+	// Newer daemons say "container <id> is using its referenced image <id>".
+	stderrImageInUseNew = "is using its referenced image"
 )
 
 // RemoveImage deletes one image from a machine.
@@ -511,7 +513,7 @@ func (c Client) RemoveImage(ctx context.Context, reference string, extra ...stri
 	switch said := strings.ToLower(string(r.Stderr)); {
 	case strings.Contains(said, stderrNoSuchImage):
 		return fmt.Errorf("%s: %w", reference, ErrNoSuchImage)
-	case strings.Contains(said, stderrImageInUse):
+	case strings.Contains(said, stderrImageInUse), strings.Contains(said, stderrImageInUseNew):
 		return fmt.Errorf("%s: %w", reference, ErrImageInUse)
 	}
 	return err

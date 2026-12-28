@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -19,17 +21,39 @@ func logCtx() (context.Context, *bytes.Buffer) {
 }
 
 func TestBuildTagsByRelease(t *testing.T) {
-	f := &runner.Fake{}
+	f := &runner.Fake{Reply: []runner.Scripted{{Match: "image inspect", Exit: 1, Stderr: "Error: No such image: reg.example/shop:abc1234"}}}
 	ctx, _ := logCtx()
 	img, err := build(ctx, f, BuildInput{Repository: "reg.example/shop", Tag: "abc1234"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if img != "reg.example/shop:abc1234" {
-		t.Fatalf("image = %q", img)
+	if img.Image != "reg.example/shop:abc1234" || !img.Created {
+		t.Fatalf("built = %+v", img)
 	}
 	if !f.Ran("docker build -t reg.example/shop:abc1234") {
 		t.Fatalf("commands = %v", f.Commands())
+	}
+}
+
+// A tag that was there before (a redeploy, a rollback) is not this run's:
+// its undo keeps it.
+func TestBuildDoesNotClaimATagThatWasThere(t *testing.T) {
+	f := &runner.Fake{Reply: []runner.Scripted{{Match: "image inspect", Stdout: `[{"Os":"linux"}]`}}}
+	ctx, log := logCtx()
+	img, err := build(ctx, f, BuildInput{Repository: "r", Tag: "old"})
+	if err != nil || img.Created || img.Image != "r:old" {
+		t.Fatalf("built = %+v, %v", img, err)
+	}
+	f = &runner.Fake{}
+	if err := unbuild(ctx, f, img); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Commands()) != 0 || !strings.Contains(log.String(), "kept image r:old") {
+		t.Fatalf("undo of a tag that was there: %v, %q", f.Commands(), log.String())
+	}
+	f = &runner.Fake{}
+	if err := unbuild(ctx, f, Built{Image: "r:new", Created: true}); err != nil || !f.Ran("image rm r:new") {
+		t.Fatalf("undo of a tag this run made: %v, %v", err, f.Commands())
 	}
 }
 
@@ -42,22 +66,26 @@ func TestBuildRefusesAMissingTag(t *testing.T) {
 func TestBuildDryRunWritesNothing(t *testing.T) {
 	ctx, log := logCtx()
 	img, err := Build.DryRun(ctx, BuildInput{Repository: "r", Tag: "t"})
-	if err != nil || img != "r:t" {
-		t.Fatalf("dry run = %q, %v", img, err)
+	if err != nil || img.Image != "r:t" {
+		t.Fatalf("dry run = %+v, %v", img, err)
 	}
 	if !strings.Contains(log.String(), "would run") || !strings.Contains(log.String(), "docker build -t r:t") {
 		t.Fatalf("dry run said %q", log.String())
 	}
 }
 
-func TestBuildUndoTreatsAGoneImageAsRemoved(t *testing.T) {
+func TestBuildUndoKeepsGoneAndInUseImages(t *testing.T) {
 	f := &runner.Fake{Reply: []runner.Scripted{{Match: "image rm", Exit: 1, Stderr: "Error: No such image: r:t"}}}
 	if err := removeImage(context.Background(), f, "r:t"); err != nil {
 		t.Fatalf("gone image: %v", err)
 	}
 	f = &runner.Fake{Reply: []runner.Scripted{{Match: "image rm", Exit: 1, Stderr: "conflict: unable to remove repository reference \"r:t\" (must force) - container abc is using its referenced image"}}}
-	if err := removeImage(context.Background(), f, "r:t"); err == nil {
-		t.Fatal("an image in use was reported removed")
+	ctx, log := logCtx()
+	if err := removeImage(ctx, f, "r:t"); err != nil {
+		t.Fatalf("an image another deploy's container uses must be kept, not fail the undo: %v", err)
+	}
+	if !strings.Contains(log.String(), "kept image r:t") {
+		t.Fatalf("the undo did not say it kept the image: %q", log.String())
 	}
 	if f.Ran("--force") || f.Ran(" -f") {
 		t.Fatalf("undo forced the removal: %v", f.Commands())
@@ -94,8 +122,31 @@ func TestStartRunsOneContainerPerRelease(t *testing.T) {
 	}
 }
 
+// ours answers the ownership look of startIn's container: lath's label for
+// the app and the release's image.
+var ours = runner.Scripted{Match: "Config.Labels", Stdout: "shop|r:abc1234"}
+
+// A container with the release's name that lath did not start for this app,
+// or that runs another image, is neither kept nor cleared.
+func TestStartRefusesAContainerItDoesNotOwn(t *testing.T) {
+	for _, tc := range []struct{ owner, state string }{
+		{"|r:abc1234", running},    // no lath label
+		{"api|r:abc1234", exited0}, // another app's
+		{"shop|r:other", running},  // another image under this release
+	} {
+		f := &runner.Fake{Reply: []runner.Scripted{{Match: "Config.Labels", Stdout: tc.owner}, {Match: "docker inspect", Stdout: tc.state}}}
+		_, err := start(context.Background(), f, startIn())
+		if !errors.Is(err, ErrNotOurs) {
+			t.Fatalf("%q: err %v", tc.owner, err)
+		}
+		if f.Ran("docker rm") || f.Ran("docker run") || f.Ran("docker stop") {
+			t.Fatalf("%q: touched it: %v", tc.owner, f.Commands())
+		}
+	}
+}
+
 func TestStartAgainFindsTheRunningContainer(t *testing.T) {
-	f := &runner.Fake{Reply: []runner.Scripted{{Match: "docker inspect", Stdout: running}}}
+	f := &runner.Fake{Reply: []runner.Scripted{ours, {Match: "docker inspect", Stdout: running}}}
 	if _, err := start(context.Background(), f, startIn()); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +156,7 @@ func TestStartAgainFindsTheRunningContainer(t *testing.T) {
 }
 
 func TestStartReplacesAStoppedContainerOfItsName(t *testing.T) {
-	f := &runner.Fake{Reply: []runner.Scripted{{Match: "docker inspect", Stdout: exited0}}}
+	f := &runner.Fake{Reply: []runner.Scripted{ours, {Match: "docker inspect", Stdout: exited0}}}
 	if _, err := start(context.Background(), f, startIn()); err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +167,7 @@ func TestStartReplacesAStoppedContainerOfItsName(t *testing.T) {
 }
 
 func TestStartUndoStopsThenRemoves(t *testing.T) {
-	f := &runner.Fake{Reply: []runner.Scripted{{Match: "docker inspect", Stdout: running}}}
+	f := &runner.Fake{Reply: []runner.Scripted{ours, {Match: "docker inspect", Stdout: running}}}
 	if err := remove(context.Background(), f, "shop-abc1234", time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +191,7 @@ func clock(step time.Duration) func() time.Time {
 }
 
 func TestWaitHealthyNeedsUptime(t *testing.T) {
-	f := &runner.Fake{Reply: []runner.Scripted{{Match: "docker inspect", Stdout: running}}}
+	f := &runner.Fake{Reply: []runner.Scripted{ours, {Match: "docker inspect", Stdout: running}}}
 	in := HealthInput{App: App{Container: "shop-a"}, Settle: 10 * time.Millisecond, Timeout: 5 * time.Second}
 	if _, err := waitHealthy(context.Background(), f, in, clock(20*time.Millisecond)); err != nil {
 		t.Fatal(err)
@@ -159,6 +210,17 @@ func TestWaitHealthyCrashLoopIsPermanent(t *testing.T) {
 	var p interface{ Permanent() bool }
 	if !errors.As(err, &p) || !p.Permanent() {
 		t.Fatalf("a crash loop is retried: %v", err)
+	}
+}
+
+// A wait that runs out is a definite failure, so undo of the run does not
+// count it as a call that may have done something.
+func TestWaitHealthyTimeoutIsPermanent(t *testing.T) {
+	f := &runner.Fake{Reply: []runner.Scripted{{Match: "docker inspect", Stdout: "true false 0 0 starting"}}}
+	_, err := waitHealthy(context.Background(), f, HealthInput{App: App{Container: "a"}, Timeout: 30 * time.Millisecond}, time.Now)
+	var p interface{ Permanent() bool }
+	if !errors.Is(err, ErrUnhealthy) || !errors.As(err, &p) || !p.Permanent() {
+		t.Fatalf("a timed-out wait: %v", err)
 	}
 }
 
@@ -309,7 +371,7 @@ func TestStartMarksWhatItCreated(t *testing.T) {
 	if !f.Ran("--label lath.app=shop") {
 		t.Fatalf("no app label: %v", f.Commands())
 	}
-	f = &runner.Fake{Reply: []runner.Scripted{{Match: "docker inspect", Stdout: running}}}
+	f = &runner.Fake{Reply: []runner.Scripted{ours, {Match: "docker inspect", Stdout: running}}}
 	app, err = start(ctx, f, startIn())
 	if err != nil || app.Created {
 		t.Fatalf("a running container was marked created: %+v, %v", app, err)
@@ -350,3 +412,61 @@ func (q *inspectSeq) Run(context.Context, string, []string, ...proc.Option) (pro
 }
 
 func (q *inspectSeq) Describe() string { return "locally" }
+
+// Undo refuses a call a crash cut off unless its action is keyed, so only
+// actions whose retry makes the same one thing may say they are.
+func TestKeyedActions(t *testing.T) {
+	keyed := map[string]bool{
+		Build.Name():        Build.Keyed(),
+		WaitHealthy.Name():  WaitHealthy.Keyed(),
+		Start.Name():        Start.Keyed(),
+		StopPrevious.Name(): StopPrevious.Keyed(),
+		Push.Name():         Push.Keyed(),
+		RunOnce.Name():      RunOnce.Keyed(),
+	}
+	want := map[string]bool{
+		Build.Name(): true, WaitHealthy.Name(): true,
+		Start.Name(): false, StopPrevious.Name(): false, Push.Name(): false, RunOnce.Name(): false,
+	}
+	for name, got := range keyed {
+		if got != want[name] {
+			t.Errorf("%s keyed = %v, want %v", name, got, want[name])
+		}
+	}
+}
+
+// A probe that never answers 2xx is a definite failure, like a container
+// that never turns healthy, so undo does not stop at it.
+func TestWaitHealthyProbeTimeoutIsPermanent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	defer srv.Close()
+	_, err := waitHealthy(context.Background(), &runner.Fake{}, HealthInput{App: App{Container: "a"}, Probe: srv.URL, Timeout: 50 * time.Millisecond}, time.Now)
+	var p interface{ Permanent() bool }
+	if !errors.Is(err, ErrUnhealthy) || !errors.As(err, &p) || !p.Permanent() {
+		t.Fatalf("a timed-out probe: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = waitHealthy(ctx, &runner.Fake{}, HealthInput{App: App{Container: "a"}, Probe: srv.URL, Timeout: time.Second}, time.Now)
+	if err == nil || errors.As(err, &p) {
+		t.Fatalf("a probe cut off by the caller must not be definite: %v", err)
+	}
+}
+
+// A moving tag names no one release, so Start refuses it.
+func TestStartRefusesLatest(t *testing.T) {
+	in := StartInput{Name: "shop", Image: "r:latest"}
+	if err := in.check(); err == nil || !strings.Contains(err.Error(), "latest") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A restart resets health to starting, so a crash loop of a container with a
+// healthcheck is still seen as one, not waited out.
+func TestWaitHealthySeesACrashLoopThroughStarting(t *testing.T) {
+	f := &runner.Fake{Reply: []runner.Scripted{{Match: "docker inspect", Stdout: "true true 0 1 starting"}}}
+	_, err := waitHealthy(context.Background(), f, HealthInput{App: App{Container: "shop-a"}, Timeout: 300 * time.Millisecond}, time.Now)
+	if !errors.Is(err, ErrUnhealthy) || !strings.Contains(err.Error(), "crash-looping") {
+		t.Fatalf("err = %v", err)
+	}
+}

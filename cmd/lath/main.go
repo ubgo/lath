@@ -240,7 +240,7 @@ func run(args []string) int {
 				"  a flow is an exported func(workflow.Ctx, In) (Out, error)\n", verb)
 			return exitUsage
 		}
-		return runTarget(append([]string{flowArg, string(verb)}, rest...))
+		return toFlowrun(verb, rest)
 
 	case VerbRun:
 		targets, rejected, err := discover(definitionDir)
@@ -602,9 +602,9 @@ func verbUsage(w io.Writer, v Verb) {
 			VerbTUI, VerbTUI, VerbTUI, VerbRun, debugFlag)
 	case VerbRuns, VerbResume, VerbSend, VerbUndo:
 		_, _ = fmt.Fprintf(w,
-			"usage: lath %s <run> [--from=<call>] [--dry-run]\n"+
-				"       lath %s <run> <signal> <value> [--no-resume]\n"+
-				"       lath %s <run> [--skip=<call>,...]\n"+
+			"usage: lath %s <run> [--from=<call>] [--dry-run] [--older]\n"+
+				"       lath %s <run> <signal> <value> [--no-resume] [--older]\n"+
+				"       lath %s <run> [--skip=<call>,...] [--older]\n"+
 				"       lath %s\n\n"+
 				"A flow is an exported func(workflow.Ctx, In) (Out, error) in ./%s, or a\n"+
 				"var made with workflow.Define. `lath %s <flow>` rehearses it and writes\n"+
@@ -761,4 +761,20 @@ func initDefinition(dir string) int {
 	fmt.Printf("  %-16s dependencies resolved\n", goSumFile)
 	fmt.Printf("\nnext: lath %s\n", VerbList)
 	return exitOK
+}
+
+// toFlowrun hands a verb on flows to the definition's flowrun, which steps a
+// flow in its own tui: --debug (in any form) would set up a debug session for
+// nothing and reach flowrun as stray words, so it is refused.
+func toFlowrun(verb Verb, args []string) int {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == debugFlag || strings.HasPrefix(a, debugFlag+"=") {
+			fmt.Fprintf(os.Stderr, "lath: `%s` on a flow takes no %s; lath tui <flow> steps it\n", verb, debugFlag)
+			return exitUsage
+		}
+	}
+	return runTarget(append([]string{flowArg, string(verb)}, args...))
 }

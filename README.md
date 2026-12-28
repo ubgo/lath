@@ -273,7 +273,7 @@ Every package sits exactly where its import path says. Go requires a module path
 | `github.com/ubgo/lath/cmd/lath` | `kit`, `pipeline`, for the debugger only | the runner compiles a definition; it never imports one, and links no deploy library. The two exceptions are the step debugger's transport, which both ends must agree on. |
 | `github.com/ubgo/lath/action` | nothing | the Action type: a typed job with an optional dry run and undo. Actions never import the workflow library. |
 | `github.com/ubgo/lath/actions` | `action`, `kit` | the actions a deploy flow calls. |
-| `github.com/ubgo/lath/flowrun` | `actions`, `github.com/ubgo/workflow` | runs a definition's flows. Imported only by the code lath generates, so the runner itself never links it. |
+| `github.com/ubgo/lath/flowrun` | `action`, `actions`, `kit`, `github.com/ubgo/workflow` | runs a definition's flows. Imported only by the code lath generates, so the runner itself never links it. |
 | `deploydef` | `pipeline`, `steps`, never the runner | the definition. A nested module outside `go.work`, so its dependencies never enter the application's module graph. |
 
 Separate modules rather than one module with packages: a user's definition should be able to require the engine and the steps **without** pulling in the runner. Module boundaries make that structural instead of conventional.

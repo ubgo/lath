@@ -66,36 +66,67 @@ func (in BuildInput) options() (dockerkit.BuildOptions, error) {
 	}, nil
 }
 
-// Build builds an image and returns its reference. Building the same tag
-// again is safe: docker reuses its cache. Its undo removes the image; an
-// image already gone counts as removed, and one a container still uses is
-// an error, never forced.
-var Build = action.New("docker.build", func(ctx context.Context, in BuildInput) (Image, error) {
-	return build(ctx, where.On(in.On), in)
-}).WithDryRun(dryBuild).WithUndo(func(ctx context.Context, in BuildInput, out Image) error {
-	return removeImage(ctx, where.On(in.On), out)
-})
-
-func build(ctx context.Context, r runner.Runner, in BuildInput) (Image, error) {
-	opts, err := in.options()
-	if err != nil {
-		return "", err
-	}
-	action.Logf(ctx, "building %s %s", opts.Tag, r.Describe())
-	if err := dockerkit.On(r).WithOutput(action.Log(ctx)).Build(ctx, opts); err != nil {
-		return "", fmt.Errorf("docker.build: %w", err)
-	}
-	return Image(opts.Tag), nil
+// Built is what Build made.
+type Built struct {
+	// Image is the reference built.
+	Image Image `json:"image"`
+	// Created is true when the tag was not there before Build ran, so the
+	// image is this run's to remove.
+	Created bool `json:"created,omitempty"`
 }
 
-func dryBuild(ctx context.Context, in BuildInput) (Image, error) {
+// Build builds an image and returns its reference. Building the same tag
+// again is safe: docker reuses its cache.
+//
+// Its undo removes the image only when Build created the tag: a tag that
+// was there before (a redeploy, a rollback to an earlier commit) is kept. An
+// image already gone counts as removed, and one a container still uses is
+// kept, never forced: undo removes this run's containers first, so that
+// container is another deploy's.
+//
+// It is declared keyed (WithKey): the tag names what it makes, so a try a
+// crash cut off and the try after it make one image. That later try finds
+// the tag there and does not claim it, so the undo keeps it and says so.
+var Build = action.New("docker.build", func(ctx context.Context, in BuildInput) (Built, error) {
+	return build(ctx, where.On(in.On), in)
+}).WithDryRun(dryBuild).WithUndo(func(ctx context.Context, in BuildInput, out Built) error {
+	return unbuild(ctx, where.On(in.On), out)
+}).WithKey()
+
+func unbuild(ctx context.Context, r runner.Runner, out Built) error {
+	if !out.Created {
+		action.Logf(ctx, "kept image %s: it was there before this run built it", out.Image)
+		return nil
+	}
+	return removeImage(ctx, r, out.Image)
+}
+
+func build(ctx context.Context, r runner.Runner, in BuildInput) (Built, error) {
 	opts, err := in.options()
 	if err != nil {
-		return "", err
+		return Built{}, err
+	}
+	d := dockerkit.On(r)
+	_, err = d.InspectImage(ctx, opts.Tag)
+	created := errors.Is(err, dockerkit.ErrNoSuchImage)
+	if err != nil && !created {
+		return Built{}, fmt.Errorf("docker.build: %w", err)
+	}
+	action.Logf(ctx, "building %s %s", opts.Tag, r.Describe())
+	if err := d.WithOutput(action.Log(ctx)).Build(ctx, opts); err != nil {
+		return Built{}, fmt.Errorf("docker.build: %w", err)
+	}
+	return Built{Image: Image(opts.Tag), Created: created}, nil
+}
+
+func dryBuild(ctx context.Context, in BuildInput) (Built, error) {
+	opts, err := in.options()
+	if err != nil {
+		return Built{}, err
 	}
 	action.Logf(ctx, "would run %s: %s", where.On(in.On).Describe(),
 		proc.CommandLine(dockerkit.Program, opts.BuildArgs()...))
-	return Image(opts.Tag), nil
+	return Built{Image: Image(opts.Tag)}, nil
 }
 
 func removeImage(ctx context.Context, r runner.Runner, img Image) error {
@@ -104,6 +135,13 @@ func removeImage(ctx context.Context, r runner.Runner, img Image) error {
 	}
 	err := dockerkit.On(r).RemoveImage(ctx, string(img))
 	if errors.Is(err, dockerkit.ErrNoSuchImage) {
+		return nil
+	}
+	if errors.Is(err, dockerkit.ErrImageInUse) {
+		// Undo runs newest first, so a container this run started is gone
+		// by now: the one holding the image is another deploy's (a redeploy
+		// of the same commit found it running), and the image is its too.
+		action.Logf(ctx, "kept image %s: a container this run did not start still uses it", img)
 		return nil
 	}
 	if err != nil {

@@ -48,6 +48,11 @@ func launchAndAttach(args []string) int {
 		fmt.Fprintln(os.Stderr, "lath:", err)
 		return exitUsage
 	}
+	// A flow picked from the list steps in flowrun's own stepper, as
+	// `lath tui <flow>` does, not under a debug session.
+	if flow, rest, ok := flowCommand(command); ok {
+		return toFlowrun(VerbTUI, append([]string{flow}, rest...))
+	}
 
 	self, err := os.Executable()
 	if err != nil {

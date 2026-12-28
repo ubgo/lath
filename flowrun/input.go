@@ -111,12 +111,14 @@ func parseInput[In any](args []string) (In, error) {
 			fv.SetBool(true)
 		case s.value == "\x00bare":
 			return in, usagef("--%s needs =<value>", s.name)
-		case strings.HasPrefix(s.value, "{") || strings.HasPrefix(s.value, "["):
-			if err := json.Unmarshal([]byte(s.value), fv.Addr().Interface()); err != nil {
+		case f.simple:
+			// Text as it is typed, even when it starts with [ or { (an
+			// IPv6 site such as [::1]:443).
+			if err := setScalar(fv, s.value); err != nil {
 				return in, usagef("--%s: %v", s.name, err)
 			}
-		case f.simple:
-			if err := setScalar(fv, s.value); err != nil {
+		case strings.HasPrefix(s.value, "{") || strings.HasPrefix(s.value, "["):
+			if err := json.Unmarshal([]byte(s.value), fv.Addr().Interface()); err != nil {
 				return in, usagef("--%s: %v", s.name, err)
 			}
 		default:

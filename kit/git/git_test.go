@@ -186,6 +186,11 @@ func TestStatusReportsPorcelain(t *testing.T) {
 	if !f.Ran("--porcelain") {
 		t.Errorf("did not ask for the stable format: %v", f.Commands())
 	}
+	// A status must not refresh the index: a rehearsal writes nothing, not
+	// even .git/index.
+	if !f.Ran("--no-optional-locks") {
+		t.Errorf("status may write the index: %v", f.Commands())
+	}
 }
 
 func TestStatusReportsAFailure(t *testing.T) {

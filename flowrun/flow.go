@@ -63,6 +63,8 @@ func (f flowOf[In, Out]) sealed() flowOps {
 // changes something holds kit/lock's flock at Path on Host for as long as it
 // runs, so two deploys to one machine never run at once, whoever starts
 // them. An input that is not a Target is locked per flow on this machine.
+// LockOn must have a value receiver: the input is passed by value, so a
+// pointer-receiver LockOn is not seen and only this machine's lock is taken.
 type Target interface {
 	LockOn() (host ssh.Host, path string)
 }

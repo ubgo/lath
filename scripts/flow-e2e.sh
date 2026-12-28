@@ -43,6 +43,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/ubgo/lath/action"
 	_ "github.com/ubgo/lath/flowrun" // lath runs the flows through it
@@ -79,6 +80,43 @@ var Gated = workflow.Define("gated", func(ctx workflow.Ctx, n Note) (string, err
 	}
 	return workflow.Do(ctx, "touch", touch, n)
 }, workflow.Accepts(approve))
+
+var logLine = action.New("e2e.log", func(_ context.Context, n Note) (string, error) {
+	f, err := os.OpenFile(filepath.Join(n.Dir, "log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	_, err = f.WriteString(n.Name + "\n")
+	return n.Name, err
+}).WithDryRun(func(_ context.Context, n Note) (string, error) { return n.Name, nil })
+
+// hold waits until the file "go" exists, so the script can kill the run
+// in the middle of a call.
+var hold = action.New("e2e.hold", func(ctx context.Context, n Note) (string, error) {
+	_ = os.WriteFile(filepath.Join(n.Dir, "holding"), nil, 0o600)
+	for {
+		if _, err := os.Stat(filepath.Join(n.Dir, "go")); err == nil {
+			return "held", nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}).WithDryRun(func(context.Context, Note) (string, error) { return "held", nil })
+
+// Steps logs, holds, then logs again.
+func Steps(ctx workflow.Ctx, n Note) (string, error) {
+	if _, err := workflow.Do(ctx, "first", logLine, Note{Dir: n.Dir, Name: "first"}); err != nil {
+		return "", err
+	}
+	if _, err := workflow.Do(ctx, "hold", hold, n); err != nil {
+		return "", err
+	}
+	return workflow.Do(ctx, "second", logLine, Note{Dir: n.Dir, Name: "second"})
+}
 
 // UndoActions are the undos of this definition's actions.
 func UndoActions() []undo.Action {
@@ -122,4 +160,16 @@ set -e
 id="$(runid)"
 "$tmp/lath" send "$id" approve true 2>"$tmp/err" || fail "send: $(cat "$tmp/err")"
 [ -e "$tmp/out/b" ] || fail "send did not carry the run on"
+# A run killed in the middle of a call carries on with lath resume, and a
+# call that finished before the kill is not done again.
+mkdir -p "$tmp/hold"
+"$tmp/lath" run steps --dir="$tmp/hold" --apply 2>"$tmp/err" </dev/null &
+pid=$!
+for _ in $(seq 1 600); do [ -e "$tmp/hold/holding" ] && break; sleep 0.1; done
+[ -e "$tmp/hold/holding" ] || fail "the run never reached the held call: $(cat "$tmp/err")"
+kill -9 "$pid"; wait "$pid" 2>/dev/null || true
+id="$(runid)"
+touch "$tmp/hold/go"
+"$tmp/lath" resume "$id" 2>"$tmp/err" </dev/null || fail "resume after a kill: $(cat "$tmp/err")"
+[ "$(cat "$tmp/hold/log")" = "$(printf 'first\nsecond')" ] || fail "after the kill and resume the log is: $(cat "$tmp/hold/log")"
 echo "flow-e2e: ok"

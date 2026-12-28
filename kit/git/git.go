@@ -153,7 +153,7 @@ func (c Client) Branch(ctx context.Context) (string, error) {
 // "is it clean" and "show me what is dirty", and a parser for the full format
 // would be code with no reader. RequireClean is the answer to the first.
 func (c Client) Status(ctx context.Context) (string, error) {
-	r, err := c.where.Run(ctx, Program, c.args("status", "--porcelain"), c.opts()...)
+	r, err := c.where.Run(ctx, Program, c.args("--no-optional-locks", "status", "--porcelain"), c.opts()...)
 	if err := runner.Check("git status", c.where, r, err); err != nil {
 		return "", err
 	}

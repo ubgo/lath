@@ -187,6 +187,12 @@ func discover(dir string) (targets []Target, rejected []string, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// runs/ holds run history and is never a namespace; Go files left there
+	// (a namespace named runs before it was reserved) are said, not dropped
+	// in silence.
+	if goFiles, _ := filepath.Glob(filepath.Join(dir, runsDirName, "*.go")); len(goFiles) > 0 {
+		rejected = append(rejected, fmt.Sprintf("  %s/: holds run history and is not a namespace; move its targets to another folder", runsDirName))
+	}
 	for _, ns := range namespaces {
 		nsTargets, nsRejected, err := discoverPackage(filepath.Join(dir, ns), ns)
 		if err != nil {

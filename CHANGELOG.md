@@ -8,7 +8,7 @@ Each module is versioned independently, because they are independently importabl
 
 ### Added
 
-- **Flows (experimental).** A target may be a flow: an exported `func(workflow.Ctx, In) (Out, error)`, or an exported variable made with `workflow.Define`, on `github.com/ubgo/workflow` v0.3. `lath run <flow>` rehearses it and changes nothing; `--apply` runs it and keeps every finished call in `.lath/runs/`. New commands `lath runs`, `lath resume <run>` (with `--from=<call>` and `--dry-run`), `lath send <run> <signal> <value>` and `lath undo <run>` (with `--skip=<call>`); `lath tui <flow>` stops before each call. See `docs/FLOWS.md`.
+- **Flows (experimental).** A target may be a flow: an exported `func(workflow.Ctx, In) (Out, error)`, or an exported variable made with `workflow.Define`, on `github.com/ubgo/workflow` v0.3. `lath run <flow>` rehearses it and changes nothing; `--apply` runs it and keeps every finished call in `.lath/runs/`. New commands `lath runs`, `lath resume <run>` (with `--from=<call>` and `--dry-run`), `lath send <run> <signal> <value>` (with `--no-resume`) and `lath undo <run>` (with `--skip=<call>`, and `--older` for a run that is not the newest of its flow); `lath tui <flow>` stops before each call. See `docs/FLOWS.md`.
 - **`action`**, a new module: the `Action` type, a typed job with an optional dry run, undo and idempotency key, that never imports the workflow library.
 - **`actions`**, a new module: `git.ResolveCommit`, `docker.Build`, `Push`, `RunOnce`, `Start`, `WaitHealthy`, `StopPrevious` and `caddy.Route`.
 - **`flowrun`**, a new module: runs a definition's flows; imported only by the dispatcher lath generates.
@@ -16,7 +16,7 @@ Each module is versioned independently, because they are independently importabl
 
 ### Changed
 
-- `runs` is no longer a possible namespace: `.lath/runs/` holds run history, which lath neither discovers targets in nor hashes.
+- `runs` is no longer a possible namespace: `.lath/runs/` holds run history, which lath neither discovers targets in nor hashes. Go files left there are named in a warning. `docker.Start` refuses the release `latest`.
 
 ## [kit/v0.1.5] — 2026-12-06
 

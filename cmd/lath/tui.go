@@ -74,7 +74,7 @@ func runTUI(args []string) int {
 		// A flow steps call by call in flowrun's own stepper, not through a
 		// debug session: hand it over whole.
 		if command, rest, ok := flowCommand(args); ok {
-			return runTarget(append([]string{flowArg, string(VerbTUI), command}, rest...))
+			return toFlowrun(VerbTUI, append([]string{command}, rest...))
 		}
 		return launchAndAttach(args)
 	}

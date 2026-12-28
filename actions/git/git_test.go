@@ -2,11 +2,14 @@ package git
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	gitkit "github.com/ubgo/lath/kit/git"
 )
 
 // gitIn runs git in dir with a fixed identity, failing the test on error.
@@ -50,7 +53,21 @@ func TestResolveCommit(t *testing.T) {
 	if !ResolveCommit.ReadOnly() || !ResolveCommit.CanDryRun() {
 		t.Fatal("ResolveCommit must be read-only, so a rehearsal can name the image it would build")
 	}
-	if _, err := ResolveCommit.Run(context.Background(), Repo{Dir: t.TempDir()}); err == nil {
-		t.Fatal("a folder that is not a repository gave a commit")
+	// Not a repository is not a dirty tree: no "commit or stash" advice,
+	// and not marked final.
+	var p interface{ Permanent() bool }
+	if _, err := ResolveCommit.Run(context.Background(), Repo{Dir: t.TempDir()}); err == nil || errors.Is(err, gitkit.ErrDirty) || errors.As(err, &p) {
+		t.Fatalf("a folder that is not a repository: %v", err)
+	}
+	// Uncommitted changes are refused, for good, unless allowed.
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ResolveCommit.Run(context.Background(), Repo{Dir: dir})
+	if !errors.Is(err, gitkit.ErrDirty) || !errors.As(err, &p) || !p.Permanent() {
+		t.Fatalf("a dirty tree: %v", err)
+	}
+	if got, err := ResolveCommit.Run(context.Background(), Repo{Dir: dir, AllowDirty: true}); err != nil || got.SHA != head {
+		t.Fatalf("AllowDirty: %+v, %v", got, err)
 	}
 }
