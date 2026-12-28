@@ -30,6 +30,9 @@ func (e *env) lock(ctx context.Context, f Flow, in any) (func(), error) {
 		}
 		return func() { _ = h.Release() }, nil
 	}
+	if err := e.runsDir(); err != nil {
+		return nil, err
+	}
 	name := strings.NewReplacer(" ", ".", "/", ".").Replace(f.Name())
 	path := filepath.Join(e.dir, ".lock."+name)
 	l, err := lock.Acquire(ctx, path, note)

@@ -26,7 +26,10 @@ const (
 // runVerb is `run <flow> [input...] [--apply] [--run=<id>]`, and `tui` with
 // step set.
 func (e *env) runVerb(ctx context.Context, args []string, step bool) (int, error) {
-	_, apply, args := takeFlag(args, applyFlag)
+	apply, args, err := takeSwitch(args, applyFlag)
+	if err != nil {
+		return ExitUsage, err
+	}
 	id, named, args := takeFlag(args, runFlag)
 	if len(args) == 0 {
 		e.usage()
@@ -136,7 +139,9 @@ func (e *env) report(ctx context.Context, store *filestore.Store, id workflow.Ru
 	var re *workflow.RunError
 	if !errors.As(err, &re) {
 		if ctx.Err() != nil {
+			// Stopped on purpose (q in the tui, Ctrl-C): not a fault.
 			_, _ = fmt.Fprintf(e.errw, "run %s: stopped; continue it with: lath resume %s\n", id, id)
+			return ExitStopped, nil
 		}
 		return ExitInternal, err
 	}
@@ -184,8 +189,8 @@ func (e *env) printOutput(out any) {
 // so a run's history (inputs, outputs, errors) is never committed by
 // accident.
 func (e *env) store() (*filestore.Store, error) {
-	if err := os.MkdirAll(e.dir, 0o700); err != nil {
-		return nil, fmt.Errorf("the runs folder: %w", err)
+	if err := e.runsDir(); err != nil {
+		return nil, err
 	}
 	ignore := filepath.Join(e.dir, ".gitignore")
 	if _, err := os.Stat(ignore); errors.Is(err, os.ErrNotExist) {
@@ -194,6 +199,18 @@ func (e *env) store() (*filestore.Store, error) {
 		}
 	}
 	return filestore.Dir(e.dir), nil
+}
+
+// runsDir makes the runs folder private to the user, whoever made it first
+// (the lock is taken in it before the store is opened).
+func (e *env) runsDir() error {
+	if err := os.MkdirAll(e.dir, 0o700); err != nil {
+		return fmt.Errorf("the runs folder: %w", err)
+	}
+	if err := os.Chmod(e.dir, 0o700); err != nil {
+		return fmt.Errorf("the runs folder: %w", err)
+	}
+	return nil
 }
 
 // observer prints each call as it is saved, and each change of the run.

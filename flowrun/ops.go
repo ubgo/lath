@@ -135,7 +135,10 @@ const (
 // point are not done again.
 func (e *env) resumeVerb(ctx context.Context, args []string) (int, error) {
 	from, hasFrom, args := takeFlag(args, fromFlag)
-	_, dry, args := takeFlag(args, dryRunFlag)
+	dry, args, err := takeSwitch(args, dryRunFlag)
+	if err != nil {
+		return ExitUsage, err
+	}
 	if len(args) != 1 {
 		return ExitUsage, usagef("resume takes one run id")
 	}
@@ -179,6 +182,16 @@ func (e *env) resumeVerb(ctx context.Context, args []string) (int, error) {
 		return ExitInternal, err
 	}
 	defer unlock()
+	// The point to start from was chosen before the lock; another resume
+	// may have moved the run on meanwhile, so choose again rather than
+	// start a run that moved on from an old call.
+	now, err := store.View(ctx, id)
+	if err != nil {
+		return ExitInternal, err
+	}
+	if now.Status != v.Status || now.Attempt != v.Attempt || now.Generation != v.Generation {
+		return ExitUsage, usagef("run %s changed while this resume waited (now %s); look at lath runs, then resume again if needed", id, now.Status)
+	}
 	return e.applyOn(ctx, store, f, in, id, from, false)
 }
 
@@ -235,7 +248,10 @@ func (e *env) previewResume(ctx context.Context, store *filestore.Store, v journ
 // sendVerb is `send <run> <signal> <value> [--no-resume]`: it keeps the
 // signal in the run's inbox, then continues the run unless told not to.
 func (e *env) sendVerb(ctx context.Context, args []string) (int, error) {
-	_, noResume, args := takeFlag(args, noResumeFlag)
+	noResume, args, err := takeSwitch(args, noResumeFlag)
+	if err != nil {
+		return ExitUsage, err
+	}
 	if len(args) != 3 {
 		return ExitUsage, usagef("send takes a run id, a signal and a value")
 	}
@@ -276,17 +292,13 @@ func (e *env) sendVerb(ctx context.Context, args []string) (int, error) {
 // --skip list) runs again. It refuses, undoing
 // nothing, while any effect has no undo, unless --skip names it.
 func (e *env) undoVerb(ctx context.Context, args []string) (int, error) {
+	values, _, args := takeFlags(args, skipFlag)
 	var skips []string
-	for {
-		v, found, rest := takeFlag(args, skipFlag)
-		if !found {
-			break
-		}
+	for _, v := range values {
 		if v == "" {
 			return ExitUsage, usagef("--skip needs =<call>[,<call>...]")
 		}
 		skips = append(skips, strings.Split(v, ",")...)
-		args = rest
 	}
 	if len(args) != 1 {
 		return ExitUsage, usagef("undo takes one run id")
@@ -319,6 +331,12 @@ func (e *env) undoVerb(ctx context.Context, args []string) (int, error) {
 	if !v.Status.Stopped() {
 		return ExitUsage, usagef("run %s is %s, so it may still change things; finish it first (%s), then undo it",
 			id, v.Status, finishHint(v))
+	}
+	for _, r := range v.Records {
+		if r.Action == docker.StopPrevious.Name() && slices.Contains(skips, r.Key) {
+			_, _ = fmt.Fprintf(e.errw, "note: %s already removed the old release; undoing what replaced it leaves nothing serving until you deploy the old release again\n", r.Key)
+			break
+		}
 	}
 	_, _ = fmt.Fprintf(e.errw, "undoing run %s, newest first\n", id)
 	res, err := undo.Run(withLog(ctx, e), store, id, actions, undo.Skip(skips...))

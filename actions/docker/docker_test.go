@@ -186,7 +186,7 @@ func keep() App { return App{Container: "shop-new", Prefix: "shop-"} }
 
 func TestStopPreviousRetiresOnlyOwnOldReleases(t *testing.T) {
 	f := &runner.Fake{Reply: []runner.Scripted{
-		{Match: "docker ps", Stdout: "shop-old\nshop-new\nmyshop-x\n"},
+		{Match: "docker ps", Stdout: "shop-old\nshop-new\nmyshop-x\nshop-worker-abc\n"},
 		{Match: "docker inspect", Stdout: running},
 	}}
 	got, err := stopPrevious(context.Background(), f, StopInput{Keep: keep()}, false)
@@ -196,7 +196,7 @@ func TestStopPreviousRetiresOnlyOwnOldReleases(t *testing.T) {
 	if len(got.Containers) != 1 || got.Containers[0] != "shop-old" {
 		t.Fatalf("retired %v", got.Containers)
 	}
-	if f.Ran("docker stop --time 10 shop-new") || f.Ran("myshop-x") && f.Ran("docker stop --time 10 myshop-x") {
+	if f.Ran("docker stop --time 10 shop-new") || f.Ran("docker stop --time 10 myshop-x") || f.Ran("shop-worker-abc") {
 		t.Fatalf("stopped a container it should keep: %v", f.Commands())
 	}
 }
@@ -278,5 +278,16 @@ func TestWaitHealthyUndoesNothing(t *testing.T) {
 	ctx := context.Background()
 	if err := WaitHealthy.Undo(ctx, HealthInput{App: App{Container: "shop-1"}}, App{Container: "shop-1"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestStartRefusesAReleaseWithTheSeparator: a release with "-" in it could
+// make one app's container look like another's release to StopPrevious.
+func TestStartRefusesAReleaseWithTheSeparator(t *testing.T) {
+	in := startIn()
+	in.Release = "worker-abc"
+	ctx, _ := logCtx()
+	if _, err := start(ctx, &runner.Fake{}, in); err == nil || !strings.Contains(err.Error(), "must not contain") {
+		t.Fatalf("err = %v", err)
 	}
 }

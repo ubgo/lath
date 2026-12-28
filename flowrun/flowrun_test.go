@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ubgo/lath/action"
+	"github.com/ubgo/lath/actions/docker"
 	workflow "github.com/ubgo/workflow"
 	"github.com/ubgo/workflow/undo"
 )
@@ -294,7 +295,8 @@ func TestUndoNewestFirstAndRefusesUncovered(t *testing.T) {
 	if len(h.w.undone) != 0 {
 		t.Fatalf("a refused undo undid %v", h.w.undone)
 	}
-	if code := cfgUndo("undo", id, "--skip=bare#0"); code != ExitOK || strings.Join(h.w.undone, ",") != "make:made-x" {
+	// --skip may come more than once; every one counts.
+	if code := cfgUndo("undo", id, "--skip=bare#0", "--skip=gone#0"); code != ExitOK || strings.Join(h.w.undone, ",") != "make:made-x" {
 		t.Fatalf("undo --skip: %d %v", code, h.w.undone)
 	}
 }
@@ -405,5 +407,66 @@ func TestUnknownRunAndFlow(t *testing.T) {
 	}
 	if code := h.main("run", "nope"); code != ExitUsage {
 		t.Fatalf("run of no flow: %d", code)
+	}
+}
+
+// TestSwitchesTakeNoValue: --apply=false is refused rather than read as
+// --apply, and the runs folder a first apply makes (the lock is taken in it
+// first) is private to the user.
+func TestSwitchesTakeNoValue(t *testing.T) {
+	h := newHarness(t)
+	for _, args := range [][]string{
+		{"run", "deploy", "prod", "--apply=false"},
+		{"resume", "x", "--dry-run=no"},
+		{"send", "x", "approve", "true", "--no-resume=0"},
+	} {
+		if code := h.main(args...); code != ExitUsage || !strings.Contains(h.errw.String(), "takes no value") {
+			t.Fatalf("%v: exit %d, %q", args, code, h.errw.String())
+		}
+	}
+	if h.w.made.Load() != 0 {
+		t.Fatalf("a refused --apply=false made %d", h.w.made.Load())
+	}
+	if code := h.main("run", "deploy", "prod", "--apply"); code != ExitOK {
+		t.Fatalf("exit %d", code)
+	}
+	st, err := os.Stat(h.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o700 {
+		t.Fatalf("the runs folder is %v, want private (0700)", st.Mode().Perm())
+	}
+}
+
+// TestStoppedByThePerson: a run stopped on purpose (its context cancelled,
+// as q in the tui or Ctrl-C does) exits 3 with the resume hint, not as a
+// fault of lath.
+func TestStoppedByThePerson(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f := false
+	code := Main(ctx, Config{Flows: h.flows, Dir: h.dir, Stdout: &h.out, Stderr: &h.errw, Interactive: &f, Stdin: strings.NewReader("")}, []string{"run", "deploy", "prod", "--apply"})
+	if code != ExitStopped || !strings.Contains(h.errw.String(), "lath resume") || strings.Contains(h.errw.String(), "context canceled") {
+		t.Fatalf("exit %d, %q", code, h.errw.String())
+	}
+}
+
+// TestUndoWarnsWhenTheOldReleaseIsGone: skipping a stop-previous call is
+// allowed, but undo says the site will have nothing serving.
+func TestUndoWarnsWhenTheOldReleaseIsGone(t *testing.T) {
+	h := newHarness(t)
+	retire := action.New(docker.StopPrevious.Name(), func(context.Context, string) (string, error) { return "retired", nil }).
+		WithDryRun(func(context.Context, string) (string, error) { return "would retire", nil })
+	h.flows["retire"] = Define("retire", func(ctx workflow.Ctx, env string) (string, error) {
+		return workflow.Do(ctx, "stop-old", retire, env)
+	})
+	if code := h.main("run", "retire", "x", "--apply"); code != ExitOK {
+		t.Fatalf("exit %d", code)
+	}
+	id := h.runID()
+	if code := h.main("undo", id, "--skip=stop-old#0"); code != ExitOK || !strings.Contains(h.errw.String(), "nothing serving") {
+		t.Fatalf("exit %d, %q", code, h.errw.String())
 	}
 }

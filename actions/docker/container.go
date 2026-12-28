@@ -95,6 +95,11 @@ func (in StartInput) check() error {
 		return fmt.Errorf("docker.start: Release (or a tagged Image) is required, so each release gets its own container")
 	case in.Image == "":
 		return fmt.Errorf("docker.start: Image is required")
+	case strings.Contains(in.release(), nameSeparator):
+		// StopPrevious tells this app's releases from another app's that
+		// starts with the same name (api and api-worker) by the release
+		// having no separator in it.
+		return fmt.Errorf("docker.start: release %q must not contain %q, so app %s's containers are never taken for another app's", in.release(), nameSeparator, in.Name)
 	}
 	return nil
 }
@@ -204,7 +209,10 @@ type HealthInput struct {
 	App App `json:"app"`
 	// Probe, when set, is a URL that must answer 2xx; "%s" in it is replaced
 	// by the container name. Empty uses the image's HEALTHCHECK, or Settle of
-	// uptime when it declares none.
+	// uptime when it declares none. The URL is fetched from the machine lath
+	// runs on, so a container name in it resolves only where that machine
+	// shares the container's network; for a container on another machine
+	// (On set) use a published address, or the HEALTHCHECK.
 	Probe string `json:"probe,omitempty"`
 	// Timeout is how long to wait in all; zero is DefaultHealthTimeout.
 	Timeout time.Duration `json:"timeout,omitempty"`
@@ -368,8 +376,11 @@ func stopPrevious(ctx context.Context, r runner.Runner, in StopInput, dry bool) 
 	var old []string
 	for _, n := range names {
 		// docker's name filter matches anywhere in the name, so check the
-		// prefix here: a filter match alone is not ownership.
-		if n != in.Keep.Container && strings.HasPrefix(n, prefix) {
+		// prefix here: a filter match alone is not ownership. A rest with a
+		// separator in it is another app's (api-worker-x is not a release
+		// of api), since Start refuses a release with one.
+		rest, own := strings.CutPrefix(n, prefix)
+		if n != in.Keep.Container && own && !strings.Contains(rest, nameSeparator) {
 			old = append(old, n)
 		}
 	}

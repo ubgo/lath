@@ -70,8 +70,10 @@ The definition's `go.mod` must require `github.com/ubgo/lath/flowrun`, and one o
 ## Commands
 
 ```sh
-lath run deploy prod                    # a rehearsal: every docker and caddy command it would run, nothing changed
-lath run deploy prod --apply            # does it; every call is kept in .lath/runs/
+lath run deploy prod --repo=registry.example.com/shop --app=shop --site=shop.example.com
+                                        # a rehearsal: every docker and caddy command it would run, nothing changed
+lath run deploy prod --repo=registry.example.com/shop --app=shop --site=shop.example.com --apply
+                                        # does it; every call is kept in .lath/runs/
 lath runs                               # the saved runs and how each ended
 lath resume <run>                       # carry on: calls that finished are not done again
 lath resume <run> --from=build#0        # build again, and everything after it
@@ -83,7 +85,7 @@ lath tui deploy prod --apply            # stop before each call: enter runs it, 
 
 Input comes from the words after the flow's name: positional words fill the simple fields in order, `--field=value` sets one by its JSON name, and `--input=<json>` gives the whole value.
 
-Exit codes: 0 done, 2 a usage mistake, 4 the run failed, 5 the run waits for something (`lath send` or `lath resume` continues it).
+Exit codes: 0 done, 1 lath itself could not run (the store, a lock), 2 a usage mistake, 3 you stopped it (`q` in the tui, or Ctrl-C; `lath resume` continues it), 4 the run failed, 5 the run waits for something (`lath send` or `lath resume` continues it).
 
 ### A rehearsal changes nothing
 
@@ -113,6 +115,8 @@ It refuses, and undoes nothing, when:
 - the run has not stopped: it may still change things. Finish it first (`lath resume`, or `lath send` for a run that waits).
 - two undo actions have the same name, including one that lath already has.
 
+Skipping a call does not undo it. Undoing a finished deploy with `--skip=stop-old#0` puts the old site file back while the old containers it pointed at are already gone, then removes the new container: the site goes down. Bring the old release back first (deploy it again), or undo only a deploy that failed before `stop-old`.
+
 ## Actions
 
 An action is a typed job: `action.New(name, run)`, with an optional `WithDryRun`, `WithUndo` and `WithKey`, or `action.Read(name, run)` for one that only reads. Actions take a plain `context.Context` and never import `workflow`, so they can be used outside a flow and tested on their own.
@@ -123,10 +127,10 @@ An action is a typed job: `action.New(name, run)`, with an optional `WithDryRun`
 | `docker.Build` | builds an image tagged by commit | prints the command | removes the image |
 | `docker.Push` | pushes it | prints | none |
 | `docker.RunOnce` | runs a command in the image once (`--rm`) | prints | none |
-| `docker.Start` | starts `<name>-<release>`, again only if it is not running | prints | stops and removes it |
+| `docker.Start` | starts `<name>-<release>` (a release has no `-` in it), again only if it is not running | prints | stops and removes it |
 | `docker.WaitHealthy` | waits for its HEALTHCHECK, an uptime, or a URL | prints | nothing to undo |
 | `caddy.Route` | writes a site file, validates and reloads caddy | prints the file | restores or removes it |
-| `docker.StopPrevious` | stops and removes every older `<name>-*` | lists them | none |
+| `docker.StopPrevious` | stops and removes every older `<name>-<release>`; another app's `<name>-worker-*` is left alone | lists them | none |
 
 Each action runs where its input says: an `On ssh.Host` field, or for `WaitHealthy` and `StopPrevious` the host of the app they are given. An empty host is this machine. Published ports bind to 127.0.0.1 only.
 

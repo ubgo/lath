@@ -19,6 +19,7 @@ const (
 	ExitOK       = 0
 	ExitInternal = 1 // could not run: the store, a lock, a crash of this process
 	ExitUsage    = 2 // a mistake in the command line
+	ExitStopped  = 3 // stopped by the person (q in the tui, Ctrl-C); lath resume continues it
 	ExitFailed   = 4 // the run failed, changed or was cancelled
 	ExitWaiting  = 5 // the run waits for a signal or a time; see the hint it prints
 )
@@ -188,20 +189,41 @@ func (e *env) usage() {
 // takeFlag removes --name and --name=value from args. It reports the value,
 // whether the flag was there, and the rest.
 func takeFlag(args []string, name string) (value string, found bool, rest []string) {
+	values, found, rest := takeFlags(args, name)
+	if len(values) > 0 {
+		value = values[len(values)-1]
+	}
+	return value, found, rest
+}
+
+// takeFlags is takeFlag keeping every value given, for a flag that may come
+// more than once (--skip).
+func takeFlags(args []string, name string) (values []string, found bool, rest []string) {
 	for i, a := range args {
 		if a == "--" {
-			return value, found, append(rest, args[i:]...)
+			return values, found, append(rest, args[i:]...)
 		}
 		switch {
 		case a == "--"+name:
 			found = true
 		case strings.HasPrefix(a, "--"+name+"="):
-			found, value = true, strings.TrimPrefix(a, "--"+name+"=")
+			found = true
+			values = append(values, strings.TrimPrefix(a, "--"+name+"="))
 		default:
 			rest = append(rest, a)
 		}
 	}
-	return value, found, rest
+	return values, found, rest
+}
+
+// takeSwitch takes a flag that is on when given and takes no value: a value
+// is refused, so --apply=false never changes things.
+func takeSwitch(args []string, name string) (on bool, rest []string, err error) {
+	values, on, rest := takeFlags(args, name)
+	if len(values) > 0 {
+		return false, nil, usagef("--%s takes no value; leave it out to have it off", name)
+	}
+	return on, rest, nil
 }
 
 // readLine asks a person on the terminal.
