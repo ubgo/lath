@@ -83,9 +83,9 @@ lath undo <run>                         # undo what it made, newest first
 lath tui deploy prod --apply            # stop before each call: enter runs it, c runs the rest, q stops
 ```
 
-Input comes from the words after the flow's name: positional words fill the simple fields in order, `--field=value` sets one by its JSON name, and `--input=<json>` gives the whole value.
+Input comes from the words after the flow's name: positional words fill the simple fields in order, `--field=value` sets one by its JSON name, and `--input=<json>` gives the whole value. `--apply` and `--run` belong to lath, so a field named `apply` or `run` is set through `--input` or by position.
 
-Exit codes: 0 done, 1 lath itself could not run (the store, a lock), 2 a usage mistake, 3 you stopped it (`q` in the tui, or Ctrl-C; `lath resume` continues it), 4 the run failed, 5 the run waits for something (`lath send` or `lath resume` continues it).
+Exit codes: 0 done, 1 lath itself could not run (the store, a lock), 2 a usage mistake, 4 the run failed, 5 the run waits for something (`lath send` or `lath resume` continues it), 130 you stopped it (`q` in the tui, or Ctrl-C; `lath resume` continues a real run).
 
 ### A rehearsal changes nothing
 

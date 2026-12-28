@@ -246,6 +246,8 @@ tasks:
             && GOWORK="$tmp/go.work" golangci-lint run --config "$root/.golangci.yml" ./... \
             && GOWORK="$tmp/go.work" go test -race ./...) || exit 1
         done
+        # The real path: lath, its generated dispatcher and flowrun together.
+        bash "$root/scripts/flow-e2e.sh" "$root" "$WORKFLOW_DIR"
 
   tidy:
     desc: tidy every module

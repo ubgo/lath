@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ubgo/lath/action"
+	"github.com/ubgo/lath/kit/proc"
 	"github.com/ubgo/lath/kit/runner"
 )
 
@@ -199,6 +200,10 @@ func TestStopPreviousRetiresOnlyOwnOldReleases(t *testing.T) {
 	if f.Ran("docker stop --time 10 shop-new") || f.Ran("docker stop --time 10 myshop-x") || f.Ran("shop-worker-abc") {
 		t.Fatalf("stopped a container it should keep: %v", f.Commands())
 	}
+	// Only containers Start labelled for this app are listed.
+	if !f.Ran("--filter label=lath.app=shop") {
+		t.Fatalf("stopped a container it should keep: %v", f.Commands())
+	}
 }
 
 func TestStopPreviousRefusesNoPrefix(t *testing.T) {
@@ -291,3 +296,57 @@ func TestStartRefusesAReleaseWithTheSeparator(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// TestStartMarksWhatItCreated: a container this Start ran is Created and
+// labelled for its app; one found running is not Created, and undo leaves it.
+func TestStartMarksWhatItCreated(t *testing.T) {
+	ctx, _ := logCtx()
+	f := &runner.Fake{Reply: []runner.Scripted{{Match: "docker inspect", Exit: 1, Stderr: "No such object"}}}
+	app, err := start(ctx, f, startIn())
+	if err != nil || !app.Created {
+		t.Fatalf("app %+v, err %v", app, err)
+	}
+	if !f.Ran("--label lath.app=shop") {
+		t.Fatalf("no app label: %v", f.Commands())
+	}
+	f = &runner.Fake{Reply: []runner.Scripted{{Match: "docker inspect", Stdout: running}}}
+	app, err = start(ctx, f, startIn())
+	if err != nil || app.Created {
+		t.Fatalf("a running container was marked created: %+v, %v", app, err)
+	}
+	if err := undoStart(ctx, f, startIn(), app); err != nil || f.Ran("docker stop") || f.Ran("docker rm") {
+		t.Fatalf("undo removed a container it did not create: %v, %v", err, f.Commands())
+	}
+	in := startIn()
+	in.Labels = map[string]string{"lath.app": "other"}
+	if _, err := start(ctx, &runner.Fake{}, in); err == nil {
+		t.Fatal("a Labels entry for the app label was accepted")
+	}
+}
+
+// TestWaitHealthyIgnoresOldRestarts: restarts from before the wait began are
+// history, not a crash loop; a new one is.
+func TestWaitHealthyIgnoresOldRestarts(t *testing.T) {
+	f := &runner.Fake{Reply: []runner.Scripted{{Match: "docker inspect", Stdout: "true false 2 0 none"}}}
+	if _, err := waitHealthy(context.Background(), f, HealthInput{App: App{Container: "shop-a"}, Settle: 3 * time.Second, Timeout: time.Minute}, clock(2*time.Second)); err != nil {
+		t.Fatalf("old restarts failed the check: %v", err)
+	}
+	seq := &inspectSeq{replies: []string{"true false 2 0 none", "true false 3 1 none"}}
+	if _, err := waitHealthy(context.Background(), seq, HealthInput{App: App{Container: "shop-a"}, Settle: time.Hour, Timeout: time.Minute}, clock(time.Second)); !errors.Is(err, ErrUnhealthy) {
+		t.Fatalf("a new restart passed: %v", err)
+	}
+}
+
+// inspectSeq answers each docker inspect with the next reply, then the last.
+type inspectSeq struct {
+	replies []string
+	n       int
+}
+
+func (q *inspectSeq) Run(context.Context, string, []string, ...proc.Option) (proc.Result, error) {
+	r := q.replies[min(q.n, len(q.replies)-1)]
+	q.n++
+	return proc.Result{Stdout: []byte(r)}, nil
+}
+
+func (q *inspectSeq) Describe() string { return "locally" }

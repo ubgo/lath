@@ -85,6 +85,10 @@ func (e *env) rehearse(ctx context.Context, f Flow, in any, label string, step b
 		_, _ = fmt.Fprintf(e.errw, "the rehearsal stops here: a real run would wait (%v)\n", re.Err)
 		return ExitOK, nil
 	}
+	if err != nil && ctx.Err() != nil {
+		_, _ = fmt.Fprintln(e.errw, "rehearsal stopped")
+		return ExitStopped, nil
+	}
 	if err != nil {
 		if errors.Is(err, workflow.ErrNoDryRun) {
 			_, _ = fmt.Fprintln(e.errw, "a call cannot be rehearsed: give its action a dry run, or make it read-only")
@@ -192,22 +196,20 @@ func (e *env) store() (*filestore.Store, error) {
 	if err := e.runsDir(); err != nil {
 		return nil, err
 	}
-	ignore := filepath.Join(e.dir, ".gitignore")
-	if _, err := os.Stat(ignore); errors.Is(err, os.ErrNotExist) {
-		if err := os.WriteFile(ignore, []byte("*\n"), 0o600); err != nil {
-			return nil, fmt.Errorf("the runs folder: %w", err)
-		}
-	}
 	return filestore.Dir(e.dir), nil
 }
 
-// runsDir makes the runs folder private to the user, whoever made it first
-// (the lock is taken in it before the store is opened).
+// runsDir makes the runs folder when it is missing: private to the user, and
+// ignored by git. A folder that exists (LATH_RUNS may name any) is used as it
+// is. It runs before the lock is taken in the folder, so lath makes it.
 func (e *env) runsDir() error {
+	if _, err := os.Stat(e.dir); err == nil {
+		return nil
+	}
 	if err := os.MkdirAll(e.dir, 0o700); err != nil {
 		return fmt.Errorf("the runs folder: %w", err)
 	}
-	if err := os.Chmod(e.dir, 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(e.dir, ".gitignore"), []byte("*\n"), 0o600); err != nil {
 		return fmt.Errorf("the runs folder: %w", err)
 	}
 	return nil

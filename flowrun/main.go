@@ -19,7 +19,7 @@ const (
 	ExitOK       = 0
 	ExitInternal = 1 // could not run: the store, a lock, a crash of this process
 	ExitUsage    = 2 // a mistake in the command line
-	ExitStopped  = 3 // stopped by the person (q in the tui, Ctrl-C); lath resume continues it
+	ExitStopped  = 130 // stopped by the person (q in the tui, Ctrl-C), as a shell reports Ctrl-C; lath resume continues it
 	ExitFailed   = 4 // the run failed, changed or was cancelled
 	ExitWaiting  = 5 // the run waits for a signal or a time; see the hint it prints
 )

@@ -109,14 +109,26 @@ func (e *env) open(ctx context.Context, store *filestore.Store, id workflow.RunI
 	}
 	f, ok := e.byName[v.Flow]
 	if !ok {
-		return v, nil, nil, fmt.Errorf("run %s is of flow %q, which this definition no longer has", id, v.Flow)
+		return v, nil, nil, usagef("run %s is of flow %q, which this definition no longer has", id, v.Flow)
 	}
 	b, err := startInput(v)
 	if err != nil {
 		return v, nil, nil, err
 	}
 	in, err := f.sealed().decode(b)
-	return v, f, in, err
+	if err != nil {
+		return v, nil, nil, usagef("run %s: its input no longer fits flow %s: %v", id, f.Name(), err)
+	}
+	return v, f, in, nil
+}
+
+// openCode is the exit code of an open error: a usage mistake (no such run,
+// a definition that changed) or a store that could not be read.
+func openCode(err error) int {
+	if errors.Is(err, ErrUsage) {
+		return ExitUsage
+	}
+	return ExitInternal
 }
 
 // Flags of resume, send and undo.
@@ -158,7 +170,7 @@ func (e *env) resumeVerb(ctx context.Context, args []string) (int, error) {
 	defer func() { _ = store.Close() }()
 	v, f, in, err := e.open(ctx, store, id)
 	if err != nil {
-		return ExitUsage, err
+		return openCode(err), err
 	}
 	switch v.Status {
 	case journal.RunDone, journal.RunCancelled:
@@ -263,7 +275,7 @@ func (e *env) sendVerb(ctx context.Context, args []string) (int, error) {
 	defer func() { _ = store.Close() }()
 	v, f, in, err := e.open(ctx, store, id)
 	if err != nil {
-		return ExitUsage, err
+		return openCode(err), err
 	}
 	if v.Status.Stopped() {
 		return ExitUsage, usagef("run %s is %s; it takes no signal", id, v.Status)
@@ -311,7 +323,7 @@ func (e *env) undoVerb(ctx context.Context, args []string) (int, error) {
 	defer func() { _ = store.Close() }()
 	v, f, in, err := e.open(ctx, store, id)
 	if err != nil {
-		return ExitUsage, err
+		return openCode(err), err
 	}
 	actions, err := undoActions(e.cfg.Undo)
 	if err != nil {

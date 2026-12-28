@@ -31,6 +31,12 @@ const (
 // nameSeparator joins a release's container name: <Name>-<Release>.
 const nameSeparator = "-"
 
+// AppLabel is the label Start puts on every container it starts, with the
+// app's Name as its value. StopPrevious retires only containers carrying it,
+// so a container started another way (shop-redis beside app shop) is never
+// touched, whatever its name.
+const AppLabel = "lath.app"
+
 // App is a started release: the container that runs it.
 type App struct {
 	// Container is the container's name, <Name>-<Release>.
@@ -43,13 +49,19 @@ type App struct {
 	Prefix string `json:"prefix"`
 	// On is the machine it runs on.
 	On ssh.Host `json:"on,omitzero"`
+	// Created is true when this Start ran the container, false when it found
+	// it already running (a redeploy of the same release, or a retry after a
+	// crash). Start's undo removes only a container it created, so undoing a
+	// redeploy never takes down the release an earlier deploy started.
+	Created bool `json:"created,omitempty"`
 }
 
 // StartInput describes one release's container.
 type StartInput struct {
 	// Name is the app; every release's container is named <Name>-<Release>.
 	// Required, and it should be specific to this app: StopPrevious retires
-	// every container named <Name>-* that is not the current one.
+	// every other container named <Name>-<release> that Start started for
+	// this Name (it carries AppLabel).
 	Name string `json:"name"`
 	// Release tells this release apart, normally the commit the image was
 	// built from. Empty takes the image's tag, which Build sets to the commit.
@@ -95,6 +107,8 @@ func (in StartInput) check() error {
 		return fmt.Errorf("docker.start: Release (or a tagged Image) is required, so each release gets its own container")
 	case in.Image == "":
 		return fmt.Errorf("docker.start: Image is required")
+	case in.Labels[AppLabel] != "":
+		return fmt.Errorf("docker.start: the %s label is set by Start itself; remove it from Labels", AppLabel)
 	case strings.Contains(in.release(), nameSeparator):
 		// StopPrevious tells this app's releases from another app's that
 		// starts with the same name (api and api-worker) by the release
@@ -112,6 +126,16 @@ func (in StartInput) app() App {
 	return a
 }
 
+// labels are Labels plus AppLabel.
+func (in StartInput) labels() map[string]string {
+	out := make(map[string]string, len(in.Labels)+1)
+	for k, v := range in.Labels {
+		out[k] = v
+	}
+	out[AppLabel] = in.Name
+	return out
+}
+
 func (in StartInput) options() dockerkit.RunOptions {
 	return dockerkit.RunOptions{
 		Name:           in.app().Container,
@@ -122,7 +146,7 @@ func (in StartInput) options() dockerkit.RunOptions {
 		Port:           in.Port,
 		EnvFile:        in.EnvFile,
 		Env:            in.Env,
-		Labels:         in.Labels,
+		Labels:         in.labels(),
 		StopTimeout:    in.StopTimeout,
 		Detach:         true,
 	}
@@ -132,9 +156,10 @@ func (in StartInput) options() dockerkit.RunOptions {
 // keeps serving until StopPrevious retires it.
 //
 // Safe to run again: a container of this name that is running is taken as
-// the one an earlier attempt started (the name holds the release), and one
-// that exists but is stopped is removed and started afresh. Its undo stops
-// and removes the container; one already gone counts as removed.
+// it is (the name holds the release; its settings are kept, and Start says
+// so), and one that exists but is stopped is removed and started afresh. Its
+// undo stops and removes the container only when this Start created it (see
+// App.Created); one already gone counts as removed.
 var Start = action.New("docker.start", func(ctx context.Context, in StartInput) (App, error) {
 	return start(ctx, where.On(in.On), in)
 }).WithDryRun(func(ctx context.Context, in StartInput) (App, error) {
@@ -145,8 +170,16 @@ var Start = action.New("docker.start", func(ctx context.Context, in StartInput) 
 		proc.CommandLine(dockerkit.Program, in.options().RunArgs()...))
 	return in.app(), nil
 }).WithUndo(func(ctx context.Context, in StartInput, out App) error {
-	return remove(ctx, where.On(in.On), out.Container, in.StopTimeout)
+	return undoStart(ctx, where.On(in.On), in, out)
 })
+
+func undoStart(ctx context.Context, r runner.Runner, in StartInput, out App) error {
+	if !out.Created {
+		action.Logf(ctx, "leaving %s running: it was already running when this deploy started it", out.Container)
+		return nil
+	}
+	return remove(ctx, r, out.Container, in.StopTimeout)
+}
 
 func start(ctx context.Context, r runner.Runner, in StartInput) (App, error) {
 	if err := in.check(); err != nil {
@@ -156,7 +189,7 @@ func start(ctx context.Context, r runner.Runner, in StartInput) (App, error) {
 	quiet := dockerkit.On(r)
 	if st, err := quiet.Inspect(ctx, app.Container); err == nil {
 		if st.Running {
-			action.Logf(ctx, "%s is already running %s", app.Container, r.Describe())
+			action.Logf(ctx, "%s is already running %s; keeping it as it is (its settings are not changed)", app.Container, r.Describe())
 			return app, nil
 		}
 		// Left by an attempt that crashed or a container that exited: the
@@ -169,6 +202,7 @@ func start(ctx context.Context, r runner.Runner, in StartInput) (App, error) {
 	if err := dockerkit.On(r).WithOutput(action.Log(ctx)).Run(ctx, in.options()); err != nil {
 		return App{}, fmt.Errorf("docker.start: %w", err)
 	}
+	app.Created = true
 	return app, nil
 }
 
@@ -283,10 +317,16 @@ func waitHealthy(ctx context.Context, r runner.Runner, in HealthInput, now func(
 	}
 	c := dockerkit.On(r)
 	var upSince time.Time
+	// Restarts counted before this wait began (a container reused from an
+	// earlier deploy may have restarted once, long ago) are not a crash loop.
+	baseRestarts := -1
 	err := wait.Until(ctx, func(ctx context.Context) (bool, error) {
 		st, err := c.Inspect(ctx, name)
 		if err != nil {
 			return false, err
+		}
+		if baseRestarts < 0 {
+			baseRestarts = st.RestartCount
 		}
 		switch st.Health {
 		case dockerkit.HealthUnhealthy:
@@ -297,7 +337,7 @@ func waitHealthy(ctx context.Context, r runner.Runner, in HealthInput, now func(
 			return false, nil
 		}
 		switch {
-		case st.Restarting || st.RestartCount > 0:
+		case st.Restarting || st.RestartCount > baseRestarts:
 			return false, unhealthy{fmt.Sprintf("%s is crash-looping (%d restart(s), last exit %d)", name, st.RestartCount, st.ExitCode)}
 		case !st.Running && st.ExitCode != 0:
 			return false, unhealthy{fmt.Sprintf("%s exited with code %d", name, st.ExitCode)}
@@ -342,7 +382,9 @@ type Retired struct {
 }
 
 // StopPrevious retires the previous releases: every container named
-// <Keep.Prefix>* except Keep.Container. Run it last, once the new release
+// <Keep.Prefix><release> that carries AppLabel for this app, except
+// Keep.Container. A container started another way, or another app's whose
+// name shares the prefix, is left alone. Run it last, once the new release
 // works, so there is never a moment with nothing serving. It refuses an
 // empty prefix, so it can never stop containers it does not own. Running it
 // again finds nothing left to stop. It has no undo: the old containers are
@@ -365,7 +407,7 @@ func stopPrevious(ctx context.Context, r runner.Runner, in StopInput, dry bool) 
 		return Retired{}, fmt.Errorf("docker.stop-previous: %s does not start with %s", in.Keep.Container, prefix)
 	}
 	c := dockerkit.On(r)
-	names, err := c.Names(ctx, prefix, "--all")
+	names, err := c.Names(ctx, prefix, "--all", "--filter", "label="+AppLabel+"="+strings.TrimSuffix(prefix, nameSeparator))
 	if err != nil {
 		if dry {
 			action.Logf(ctx, "cannot list containers here (%v); a real run would retire every %s* but %s", err, prefix, in.Keep.Container)

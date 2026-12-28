@@ -437,6 +437,67 @@ func TestSwitchesTakeNoValue(t *testing.T) {
 	if st.Mode().Perm() != 0o700 {
 		t.Fatalf("the runs folder is %v, want private (0700)", st.Mode().Perm())
 	}
+	if b, err := os.ReadFile(filepath.Join(h.dir, ".gitignore")); err != nil || string(b) != "*\n" {
+		t.Fatalf("the runs folder's .gitignore: %q, %v", b, err)
+	}
+}
+
+// TestAnExistingRunsFolderIsLeftAsItIs: a folder LATH_RUNS names that exists
+// keeps its mode and gets no .gitignore (it may be a repository's root).
+func TestAnExistingRunsFolderIsLeftAsItIs(t *testing.T) {
+	h := newHarness(t)
+	if err := os.MkdirAll(h.dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(h.dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.main("run", "deploy", "prod", "--apply"); code != ExitOK {
+		t.Fatalf("exit %d", code)
+	}
+	if st, err := os.Stat(h.dir); err != nil || st.Mode().Perm() != 0o750 {
+		t.Fatalf("an existing folder's mode was changed: %v %v", st.Mode().Perm(), err)
+	}
+	if _, err := os.Stat(filepath.Join(h.dir, ".gitignore")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an existing folder got a .gitignore: %v", err)
+	}
+}
+
+// TestRehearsalStoppedByThePerson: q or Ctrl-C during a rehearsal exits
+// 130, quietly.
+func TestRehearsalStoppedByThePerson(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f := false
+	code := Main(ctx, Config{Flows: h.flows, Dir: h.dir, Stdout: &h.out, Stderr: &h.errw, Interactive: &f, Stdin: strings.NewReader("")}, []string{"run", "deploy", "prod"})
+	if code != ExitStopped || strings.Contains(h.errw.String(), "context canceled") {
+		t.Fatalf("exit %d, %q", code, h.errw.String())
+	}
+}
+
+// TestOpenErrors: a run the definition no longer fits is a usage mistake;
+// a store that cannot be read is lath's own failure.
+func TestOpenErrors(t *testing.T) {
+	h := newHarness(t)
+	if code := h.main("run", "deploy", "prod", "--apply"); code != ExitOK {
+		t.Fatalf("exit %d", code)
+	}
+	id := h.runID()
+	delete(h.flows, "deploy")
+	if code := h.main("resume", id); code != ExitUsage {
+		t.Fatalf("a run of a flow that is gone: exit %d", code)
+	}
+	if err := os.Chmod(h.dir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(h.dir, 0o700) })
+	if os.Getuid() == 0 {
+		t.Skip("root reads any folder")
+	}
+	if code := h.main("resume", id); code != ExitInternal {
+		t.Fatalf("an unreadable store: exit %d", code)
+	}
 }
 
 // TestStoppedByThePerson: a run stopped on purpose (its context cancelled,
