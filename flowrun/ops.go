@@ -267,9 +267,6 @@ func (e *env) previewResume(ctx context.Context, store *filestore.Store, v journ
 		return ExitUsage, err
 	}
 	_, _ = fmt.Fprintf(e.out, "run %s would start attempt %d from %s\n", v.Run, p.Attempt, p.From)
-	if p.Why != "" {
-		_, _ = fmt.Fprintf(e.out, "  moved from %s: %s\n", p.Requested, p.Why)
-	}
 	if len(p.Kept) > 0 {
 		_, _ = fmt.Fprintf(e.out, "kept, not done again: %s\n", strings.Join(p.Kept, ", "))
 	}
@@ -285,6 +282,9 @@ func (e *env) previewResume(ctx context.Context, store *filestore.Store, v journ
 			}
 			_, _ = fmt.Fprintln(e.out, line)
 		}
+	}
+	for _, x := range p.Effects {
+		_, _ = fmt.Fprintln(e.out, "did:", x)
 	}
 	for _, n := range p.Notes {
 		_, _ = fmt.Fprintln(e.out, "note:", n)
@@ -337,7 +337,7 @@ func (e *env) sendVerb(ctx context.Context, args []string) (int, error) {
 			return openCode(err), err
 		}
 	}
-	if err := store.Deliver(ctx, id, journal.Record{ID: signal, Output: payload, Codec: journal.JSONCodec, Writer: "lath send", At: e.now()}); err != nil {
+	if _, err := store.Deliver(ctx, id, journal.Record{ID: signal, Output: payload, Codec: journal.JSONCodec, Writer: "lath send", At: e.now()}); err != nil {
 		return ExitInternal, err
 	}
 	_, _ = fmt.Fprintf(e.errw, "sent %s to run %s\n", signal, id)

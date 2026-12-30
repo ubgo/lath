@@ -388,6 +388,10 @@ func TestTUIStopsAndTheRunResumes(t *testing.T) {
 		t.Fatalf("after one step and q: made %d, shipped %d", h.w.made.Load(), h.w.shipped.Load())
 	}
 	id := h.runID()
+	// The call that was declined is not saved as started: nothing is unknown.
+	if v, err := filestore.Dir(h.dir).View(context.Background(), workflow.RunID(id)); err != nil || len(v.Records) != 1 || v.Records[0].Status != journal.StatusDone {
+		t.Fatalf("after q the run holds %+v, %v; want the call that ran alone", v.Records, err)
+	}
 	h.tty, h.stdin = false, ""
 	if code := h.main("resume", id); code != ExitOK {
 		t.Fatalf("resume exit %d", code)
@@ -1052,7 +1056,7 @@ func TestStepPromptAsksAgainOnAnythingElse(t *testing.T) {
 }
 
 // A call whose own context ends while the prompt asks about it (its time
-// limit) fails as that call, not as a stop by the person.
+// limit) ends as that call, not as a stop by the person.
 func TestStepPromptCallEndingIsNotAStop(t *testing.T) {
 	pr, pw := io.Pipe() // nobody answers
 	defer func() { _ = pw.Close() }()
@@ -1062,9 +1066,9 @@ func TestStepPromptCallEndingIsNotAStop(t *testing.T) {
 	step := e.stepper(pass, cancel)
 	call, callCancel := context.WithTimeout(pass, 50*time.Millisecond)
 	defer callCancel()
-	err := step(call, workflow.CallInfo{Key: "x#0"}, func(context.Context) error { t.Error("the call ran"); return nil })
-	if !errors.Is(err, context.DeadlineExceeded) || pass.Err() != nil {
-		t.Fatalf("err = %v, pass stopped: %v", err, pass.Err())
+	step(call, workflow.CallInfo{Key: "x#0"})
+	if call.Err() == nil || pass.Err() != nil {
+		t.Fatalf("the call ended: %v, pass stopped: %v", call.Err(), pass.Err())
 	}
 }
 

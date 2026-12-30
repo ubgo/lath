@@ -10,7 +10,6 @@ import (
 	"github.com/ubgo/lath/action"
 	workflow "github.com/ubgo/workflow"
 	"github.com/ubgo/workflow/filestore"
-	"github.com/ubgo/workflow/journal"
 )
 
 func withLog(ctx context.Context, e *env) context.Context { return action.WithLog(ctx, e.errw) }
@@ -23,24 +22,23 @@ func (e *env) stepping(ctx context.Context, step bool, opts []workflow.InlineOpt
 		return ctx, opts, func() {}
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return ctx, append(opts, workflow.Intercept(e.stepper(ctx, cancel))), cancel
+	return ctx, append(opts, workflow.Hook(workflow.Hooks{Before: e.stepper(ctx, cancel)})), cancel
 }
 
-// stepper asks before each call; ctx is the pass, which cancel stops.
-func (e *env) stepper(ctx context.Context, cancel context.CancelFunc) func(context.Context, workflow.CallInfo, func(context.Context) error) error {
+// stepper asks before each call; ctx is the pass, which cancel stops. A call
+// whose Before saw the pass stop is not run and not saved as started, so the
+// resume makes it as if for the first time.
+func (e *env) stepper(ctx context.Context, cancel context.CancelFunc) func(context.Context, workflow.CallInfo) context.Context {
 	// Calls in workflow.Go branches reach the stepper from several
 	// goroutines: one prompt at a time, each answer read by the call that
 	// asked, and a stop seen by every call still waiting to ask.
 	var mu sync.Mutex
 	going, stopped := false, false
-	return func(c context.Context, info workflow.CallInfo, next func(context.Context) error) error {
-		if info.Kind == journal.KindBody { // the body is not a call
-			return next(c)
-		}
+	return func(c context.Context, info workflow.CallInfo) context.Context {
 		mu.Lock()
+		defer mu.Unlock()
 		if stopped {
-			mu.Unlock()
-			return context.Canceled
+			return c
 		}
 		if !going {
 			what := info.Key
@@ -54,16 +52,14 @@ func (e *env) stepper(ctx context.Context, cancel context.CancelFunc) func(conte
 				ans, err := e.readLine(c, fmt.Sprintf("next: %s   [enter] run  [c] run the rest  [q] stop: ", what))
 				ans = strings.ToLower(ans)
 				if err != nil && ctx.Err() == nil && c.Err() != nil {
-					// Only this call ended while it was asked about (its
-					// time limit, a failed sibling branch): not a stop.
-					mu.Unlock()
-					return c.Err()
+					// Only this call ended while it was asked about (a
+					// failed sibling branch): not a stop.
+					return c
 				}
 				if err != nil || ans == "q" {
 					stopped = true
-					mu.Unlock()
 					cancel()
-					return context.Canceled
+					return c
 				}
 				if ans == "c" {
 					going = true
@@ -76,8 +72,7 @@ func (e *env) stepper(ctx context.Context, cancel context.CancelFunc) func(conte
 				_, _ = fmt.Fprintf(e.errw, "%q is not an answer; enter runs this call, c runs the rest, q stops\n", ans)
 			}
 		}
-		mu.Unlock()
-		return next(c)
+		return c
 	}
 }
 
