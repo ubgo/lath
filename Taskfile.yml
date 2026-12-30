@@ -249,6 +249,11 @@ tasks:
         # The real path: lath, its generated dispatcher and flowrun together.
         bash "$root/scripts/flow-e2e.sh" "$root" "$WORKFLOW_DIR"
 
+  check:deploy:
+    desc: "a real deploy to a throwaway server in docker: killed in the middle, resumed, undone (usage: WORKFLOW_DIR=../workflow task check:deploy)"
+    cmds:
+      - '{{.LOCK}} bash scripts/deploy-e2e.sh "{{.TASKFILE_DIR}}" "${WORKFLOW_DIR:?set WORKFLOW_DIR to a workflow checkout}"'
+
   tidy:
     desc: tidy every module
     cmds:
