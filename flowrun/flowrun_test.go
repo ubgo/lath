@@ -310,7 +310,7 @@ func TestUndoNewestFirstAndRefusesUncovered(t *testing.T) {
 		t.Fatalf("a refused undo undid %v", h.w.undone)
 	}
 	// --skip may come more than once; every one counts.
-	if code := cfgUndo("undo", id, "--skip=bare#0", "--skip=gone#0"); code != ExitOK || strings.Join(h.w.undone, ",") != "make:made-x" {
+	if code := cfgUndo("undo", id, "--skip=bare#0", "--skip=make#0"); code != ExitOK || strings.Join(h.w.undone, ",") != "" {
 		t.Fatalf("undo --skip: %d %v", code, h.w.undone)
 	}
 }

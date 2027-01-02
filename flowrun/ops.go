@@ -33,7 +33,7 @@ func (e *env) runsVerb(ctx context.Context, args []string) (int, error) {
 	}
 	store := filestore.Dir(e.dir)
 	defer func() { _ = store.Close() }()
-	ids, err := store.Runs()
+	ids, err := store.Runs(ctx)
 	if err != nil {
 		return ExitInternal, err
 	}
@@ -501,7 +501,7 @@ func (e *env) refuseOlder(ctx context.Context, store *filestore.Store, v journal
 // (a call that is not read-only). Whether they were undone since is not
 // known here, so the person checks and passes --older.
 func laterRuns(ctx context.Context, store *filestore.Store, v journal.View) ([]string, error) {
-	ids, err := store.Runs()
+	ids, err := store.Runs(ctx)
 	if err != nil {
 		return nil, err
 	}
